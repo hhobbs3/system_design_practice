@@ -8,15 +8,15 @@ export default function App() {
       <div className="sheet">
         <header className="mast">
           <div>
-            <p className="kicker">Single server</p>
+            <p className="kicker">Separate database</p>
             <h1>
               <Link to="/">Directory</Link>
             </h1>
           </div>
-          <p className="kicker">One container</p>
+          <p className="kicker">Two containers</p>
         </header>
         <p className="lede">
-          The page, the JSON API, and the SQLite file are all in this container.
+          The page and the JSON API run in the web container. User rows live in PostgreSQL, on its own server.
         </p>
         <Routes>
           <Route path="/" element={<UserList />} />

@@ -6,7 +6,7 @@ The chapter starts with one server and adds a component at a time until the syst
 
 Everything runs on your machine with [Docker Desktop](https://www.docker.com/products/docker-desktop/) and Docker Compose. There is no paid hosting. DNS, a load balancer, a database, a cache, a CDN, a queue, and metrics all have a local stand-in that behaves like the component in the book.
 
-Current step: **1 — Single server**. Steps 2–12 are still plans.
+Current step: **2 — Database on its own server**. Steps 3–12 are still plans.
 
 ## How we will work
 
@@ -18,7 +18,7 @@ Current step: **1 — Single server**. Steps 2–12 are still plans.
 
 ## Run
 
-Current step: **1 — Single server**. Docker Desktop has to be running.
+Current step: **2 — Database on its own server**. Docker Desktop has to be running. Instructions for this step are in [README.md](README.md).
 
 ```powershell
 docker compose up --build
@@ -28,9 +28,9 @@ docker compose up --build
 - Profile for user 12: http://localhost:8080/users/12
 - API: http://localhost:8080/api/users/12
 
-`docker compose ps` shows one service, `web`. Node serves the React build and the API from that container. SQLite is the file `/app/data/app.db` inside it. `docker compose down` removes the container and that file. The next start seeds the users again, including user 12 (John Smith).
+`docker compose ps` shows `web` and `postgres`. Node serves the React build and the API from `web`. PostgreSQL keeps the users in its own container and publishes no host port. `docker compose down` removes the containers and leaves the database volume, so the next start still has the same rows. `docker compose down -v` drops that volume and the next start runs the schema and seed again, including user 12 (John Smith).
 
-Stop with Ctrl+C. Run `docker compose down` when you want the container and its database file removed.
+Stop with Ctrl+C.
 
 The API is mounted at `/api` so the React profile page can use `/users/:id`.
 
@@ -362,6 +362,6 @@ Confirmed for this chapter:
 
 ## Next action
 
-Step 1 is the system you can run. Step 2 (database on its own server) waits until you ask for it.
+Step 2 is the system you can run. Step 3 (vertical scaling vs horizontal scaling) waits until you ask for it.
 
-Suggested commit for this step: `Add single server with React UI, JSON API, and SQLite`
+Suggested commit for this step: `Move the database to its own PostgreSQL server`

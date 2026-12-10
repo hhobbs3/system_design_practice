@@ -14,6 +14,6 @@ COPY server/ ./
 COPY --from=client /src/dist ./public
 ENV PORT=8080
 ENV STATIC_DIR=/app/public
-ENV DATABASE_PATH=/app/data/app.db
+ENV DATABASE_URL=postgres://directory:directory@postgres:5432/directory
 EXPOSE 8080
 CMD ["node", "src/index.js"]
