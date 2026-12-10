@@ -1,22 +1,56 @@
-async function request(path) {
+async function request(path, options = {}) {
   let response
   try {
-    response = await fetch(path)
+    response = await fetch(path, {
+      ...options,
+      headers: {
+        ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+        ...options.headers,
+      },
+    })
   } catch {
     throw new Error('The server did not respond')
   }
 
-  if (response.status === 404) return null
-  if (!response.ok) throw new Error(`The server returned ${response.status}`)
-  return response.json()
+  const role = response.headers.get('X-Db-Role')
+  const fallback = response.headers.get('X-Db-Fallback')
+  if (response.status === 204) return { body: null, role, fallback }
+
+  const body = await response.json().catch(() => null)
+  if (response.status === 404) return { body: null, role, fallback }
+  if (!response.ok) {
+    const message = body && typeof body.error === 'string'
+      ? body.error
+      : `The server returned ${response.status}`
+    throw new Error(message)
+  }
+  return { body, role, fallback }
 }
 
 export async function getUsers() {
-  const body = await request('/api/users')
+  const { body, role, fallback } = await request('/api/users')
   if (!Array.isArray(body)) throw new Error('The server returned an unexpected user list')
-  return body
+  return { users: body, role, fallback }
 }
 
 export function getUser(id) {
-  return request(`/api/users/${id}`)
+  return request(`/api/users/${id}`).then(({ body, role, fallback }) => ({
+    user: body,
+    role,
+    fallback,
+  }))
+}
+
+export function createUser(input) {
+  return request('/api/users', { method: 'POST', body: JSON.stringify(input) })
+    .then(({ body }) => body)
+}
+
+export function updateUser(id, input) {
+  return request(`/api/users/${id}`, { method: 'PUT', body: JSON.stringify(input) })
+    .then(({ body }) => body)
+}
+
+export function deleteUser(id) {
+  return request(`/api/users/${id}`, { method: 'DELETE' })
 }

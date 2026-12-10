@@ -1,21 +1,51 @@
 import { useEffect, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
-import { getUser } from '../api.js'
+import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
+import { deleteUser, getUser, updateUser } from '../api.js'
+import { readSource } from '../dbRole.js'
+import UserForm from './UserForm.jsx'
+
+function sameUser(left, right) {
+  if (!left || !right) return false
+  return JSON.stringify(left) === JSON.stringify(right)
+}
+
+async function readUntilCaughtUp(id, written) {
+  let last = null
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    last = await getUser(id)
+    if (last.fallback || sameUser(last.user, written)) return last
+    await new Promise((resolve) => setTimeout(resolve, 150))
+  }
+  return last
+}
 
 export default function UserProfile() {
   const { id } = useParams()
+  const navigate = useNavigate()
+  const location = useLocation()
   const [user, setUser] = useState(undefined)
+  const [source, setSource] = useState(null)
   const [error, setError] = useState(null)
+  const [editing, setEditing] = useState(false)
+  const [notice, setNotice] = useState(null)
 
   useEffect(() => {
     let cancelled = false
     setUser(undefined)
     setError(null)
-    getUser(id)
-      .then((row) => {
+    setEditing(false)
+    setNotice(null)
+    setSource(null)
+    const written = location.state?.justWritten
+    const load = written && String(written.id) === id
+      ? readUntilCaughtUp(id, written)
+      : getUser(id)
+    load
+      .then((read) => {
         if (cancelled) return
-        setUser(row)
-        document.title = row ? `${row.firstName} ${row.lastName}` : 'Directory'
+        setUser(read.user)
+        setSource(readSource(read.role, read.fallback))
+        document.title = read.user ? `${read.user.firstName} ${read.user.lastName}` : 'Directory'
       })
       .catch((err) => {
         if (!cancelled) setError(err.message)
@@ -23,7 +53,22 @@ export default function UserProfile() {
     return () => {
       cancelled = true
     }
-  }, [id])
+  }, [id, location.state])
+
+  async function save(input) {
+    const saved = await updateUser(id, input)
+    const read = await readUntilCaughtUp(id, saved)
+    setUser(read.user)
+    setSource(readSource(read.role, read.fallback))
+    setEditing(false)
+    setNotice('Saved on the primary. The profile reloaded from the read path.')
+    document.title = read.user ? `${read.user.firstName} ${read.user.lastName}` : 'Directory'
+  }
+
+  async function remove() {
+    await deleteUser(id)
+    navigate('/')
+  }
 
   if (error) return <p className="status" role="alert">{error}</p>
   if (user === undefined) return <p className="status">Loading profile…</p>
@@ -44,24 +89,47 @@ export default function UserProfile() {
         <Link to="/">All users</Link>
       </p>
       <h2 className="name">{user.firstName} {user.lastName}</h2>
-      <dl>
-        <dt>Id</dt>
-        <dd>{user.id}</dd>
-        <dt>Address</dt>
-        <dd>
-          {user.address.streetAddress}
-          <br />
-          {user.address.city}, {user.address.state} {user.address.postalCode}
-        </dd>
-        <dt>Phones</dt>
-        <dd>
-          <ul className="phones">
-            {user.phoneNumbers.map((phone) => (
-              <li key={phone}>{phone}</li>
-            ))}
-          </ul>
-        </dd>
-      </dl>
+      {source && <p className="source">{source}</p>}
+      {notice && <p className="status">{notice}</p>}
+      {editing ? (
+        <UserForm
+          user={user}
+          submitLabel="Save"
+          onSubmit={save}
+          onCancel={() => setEditing(false)}
+          onDelete={remove}
+        />
+      ) : (
+        <>
+          <dl>
+            <dt>Id</dt>
+            <dd>{user.id}</dd>
+            <dt>Address</dt>
+            <dd>
+              {user.address.streetAddress}
+              <br />
+              {user.address.city}, {user.address.state} {user.address.postalCode}
+            </dd>
+            <dt>Phones</dt>
+            <dd>
+              {user.phoneNumbers.length === 0 ? (
+                <span className="meta">None</span>
+              ) : (
+                <ul className="phones">
+                  {user.phoneNumbers.map((phone, index) => (
+                    <li key={`${phone}-${index}`}>{phone}</li>
+                  ))}
+                </ul>
+              )}
+            </dd>
+          </dl>
+          <div className="actions">
+            <button type="button" onClick={() => { setEditing(true); setNotice(null) }}>
+              Edit profile
+            </button>
+          </div>
+        </>
+      )}
       <h3>API response</h3>
       <pre>{JSON.stringify(user, null, 2)}</pre>
     </article>

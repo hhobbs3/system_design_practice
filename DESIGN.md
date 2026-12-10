@@ -6,7 +6,7 @@ The chapter starts with one server and adds a component at a time until the syst
 
 Everything runs on your machine with [Docker Desktop](https://www.docker.com/products/docker-desktop/) and Docker Compose. There is no paid hosting. DNS, a load balancer, a database, a cache, a CDN, a queue, and metrics all have a local stand-in that behaves like the component in the book.
 
-Current step: **4 — Load balancer**. Steps 5–12 are still plans.
+Current step: **5 — Database replication**. Steps 6–12 are still plans.
 
 ## How we will work
 
@@ -18,7 +18,7 @@ Current step: **4 — Load balancer**. Steps 5–12 are still plans.
 
 ## Run
 
-Current step: **4 — Load balancer**. Docker Desktop has to be running. Instructions for this step are in [README.md](README.md).
+Current step: **5 — Database replication**. Docker Desktop has to be running. Instructions for this step are in [README.md](README.md).
 
 ```powershell
 docker compose up --build
@@ -29,7 +29,7 @@ docker compose up --build
 - API: http://localhost:8080/api/users/12
 - Health: http://localhost:8080/health
 
-`docker compose ps` shows `lb`, `web1`, `web2`, and `postgres`. Only `lb` (nginx) publishes port `8080`. `web1` and `web2` share one image, read the same database, and publish no host port. Every response includes `X-Server-Id`. Stopping `web1` leaves the site up on `web2`. Each web container is still limited to `0.50` CPU and `128M`. Node serves the React build and the API. PostgreSQL publishes no host port. `docker compose down` removes the containers and leaves the database volume, so the next start still has the same rows. `docker compose down -v` drops that volume and the next start runs the schema and seed again, including user 12 (John Smith).
+`docker compose ps` shows `lb`, `web1`, `web2`, `postgres-primary`, and `postgres-replica`. Only `lb` (nginx) publishes port `8080`. Writes go to the primary. Reads go to the replica (`X-Db-Role: replica`) and fall back to the primary if the replica is stopped (`X-Db-Fallback: replica`). `scripts/promote-replica.ps1` stops the primary and promotes the replica. `web1` and `web2` share one image and publish no host port. Every response includes `X-Server-Id`. Each web container is still limited to `0.50` CPU and `128M`. Neither Postgres service publishes a host port. `docker compose down` leaves both database volumes. `docker compose down -v` drops them, and the next start runs the schema and seed again, including user 12 (John Smith).
 
 Stop with Ctrl+C.
 
@@ -363,6 +363,6 @@ Confirmed for this chapter:
 
 ## Next action
 
-Step 4 is the system you can run. Step 5 (database replication) waits until you ask for it.
+Step 5 is the system you can run. Step 6 (cache) waits until you ask for it.
 
-Suggested commit for this step: `Add an nginx load balancer and a second web server`
+Suggested commit for this step: `Replicate PostgreSQL and split reads from writes`

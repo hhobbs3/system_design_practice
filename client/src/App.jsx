@@ -67,15 +67,15 @@ export default function App() {
       <div className="sheet">
         <header className="mast">
           <div>
-            <p className="kicker">Load balancer</p>
+            <p className="kicker">Replication</p>
             <h1>
               <Link to="/">Directory</Link>
             </h1>
           </div>
-          <p className="kicker">web1 and web2</p>
+          <p className="kicker">primary writes, replica reads</p>
         </header>
         <p className="lede">
-          nginx owns port 8080 and sends each request to web1 or web2. Both run the same image against the same database. The id below is the server that answered this health check. Reload, or open a profile, to send another.
+          nginx still sends each request to web1 or web2. Both servers write to postgres-primary and read from postgres-replica. The id below is the web server that answered this health check. A user list or profile also shows which database served the read.
         </p>
         <ServerCap />
         <Routes>

@@ -2,11 +2,23 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import express from 'express'
-import { getUserById, getUsers, openDatabase } from './db.js'
+import {
+  createUser,
+  deleteUser,
+  getUserById,
+  getUsers,
+  isUnavailable,
+  openDatabase,
+  openPool,
+  updateUser,
+  withReplica,
+} from './db.js'
+import { parseUserBody } from './userInput.js'
 
 const port = Number(process.env.PORT || 8080)
 const staticDir = process.env.STATIC_DIR || path.join(import.meta.dirname, '../public')
-const databaseUrl = process.env.DATABASE_URL
+const writeUrl = process.env.DATABASE_WRITE_URL
+const readUrl = process.env.DATABASE_READ_URL
 const serverName = process.env.SERVER_NAME || os.hostname()
 
 function readFirst(paths) {
@@ -51,18 +63,44 @@ function readCpuLimit() {
   return Math.round(cpus * 100) / 100
 }
 
-if (!databaseUrl) {
-  console.error('DATABASE_URL is required')
+function userId(req, res) {
+  if (!/^\d+$/.test(req.params.id)) {
+    res.status(400).json({ error: 'User id must be a number' })
+    return null
+  }
+  return Number(req.params.id)
+}
+
+function markRole(res, role, fallback) {
+  res.set('X-Db-Role', role)
+  if (fallback) res.set('X-Db-Fallback', 'replica')
+}
+
+if (!writeUrl || !readUrl) {
+  console.error('DATABASE_WRITE_URL and DATABASE_READ_URL are required')
   process.exit(1)
 }
 
-const db = await openDatabase(databaseUrl)
+const primary = await openDatabase(writeUrl, 'primary')
+const replica = openPool(readUrl, 'replica')
+try {
+  const { rows } = await replica.query('SELECT pg_is_in_recovery() AS recovery')
+  console.log(`connected to replica (in recovery: ${rows[0].recovery})`)
+} catch (err) {
+  console.error(`replica not ready at startup (${err.message}); reads will use the primary until it is`)
+}
+
 const app = express()
 app.set('json spaces', 2)
 
 // The load balancer spreads requests. This header names the server that handled the one in hand.
 app.use((_req, res, next) => {
   res.set('X-Server-Id', serverName)
+  next()
+})
+
+app.use('/api', (_req, res, next) => {
+  res.set('Cache-Control', 'no-store')
   next()
 })
 
@@ -79,24 +117,82 @@ app.get('/health', (_req, res) => {
 
 app.get('/api/users', async (_req, res, next) => {
   try {
-    res.json(await getUsers(db))
+    const read = await withReplica(replica, primary, (pool) => getUsers(pool))
+    markRole(res, read.role, read.fallback)
+    res.json(read.result)
+  } catch (err) {
+    next(err)
+  }
+})
+
+app.post('/api/users', express.json({ limit: '32kb' }), async (req, res, next) => {
+  const parsed = parseUserBody(req.body)
+  if (parsed.error) {
+    res.status(400).json({ error: parsed.error })
+    return
+  }
+  try {
+    const user = await createUser(primary, parsed.value)
+    console.log(`insert user ${user.id} on primary`)
+    markRole(res, 'primary', false)
+    res.status(201).json(user)
   } catch (err) {
     next(err)
   }
 })
 
 app.get('/api/users/:id', async (req, res, next) => {
-  if (!/^\d+$/.test(req.params.id)) {
-    res.status(400).json({ error: 'User id must be a number' })
-    return
-  }
+  const id = userId(req, res)
+  if (id == null) return
   try {
-    const user = await getUserById(db, Number(req.params.id))
-    if (!user) {
+    const read = await withReplica(replica, primary, (pool) => getUserById(pool, id))
+    markRole(res, read.role, read.fallback)
+    if (!read.result) {
       res.status(404).json({ error: 'User not found' })
       return
     }
+    res.json(read.result)
+  } catch (err) {
+    next(err)
+  }
+})
+
+app.put('/api/users/:id', express.json({ limit: '32kb' }), async (req, res, next) => {
+  const id = userId(req, res)
+  if (id == null) return
+  const parsed = parseUserBody(req.body)
+  if (parsed.error) {
+    res.status(400).json({ error: parsed.error })
+    return
+  }
+  try {
+    const user = await updateUser(primary, id, parsed.value)
+    if (!user) {
+      markRole(res, 'primary', false)
+      res.status(404).json({ error: 'User not found' })
+      return
+    }
+    console.log(`update user ${user.id} on primary`)
+    markRole(res, 'primary', false)
     res.json(user)
+  } catch (err) {
+    next(err)
+  }
+})
+
+app.delete('/api/users/:id', async (req, res, next) => {
+  const id = userId(req, res)
+  if (id == null) return
+  try {
+    const deleted = await deleteUser(primary, id)
+    if (!deleted) {
+      markRole(res, 'primary', false)
+      res.status(404).json({ error: 'User not found' })
+      return
+    }
+    console.log(`delete user ${id} on primary`)
+    markRole(res, 'primary', false)
+    res.status(204).end()
   } catch (err) {
     next(err)
   }
@@ -113,7 +209,15 @@ app.use((req, res) => {
 })
 
 app.use((err, _req, res, _next) => {
+  if (err.type === 'entity.parse.failed') {
+    res.status(400).json({ error: 'Request body must be JSON' })
+    return
+  }
   console.error(err)
+  if (isUnavailable(err)) {
+    res.status(503).json({ error: 'Primary is unavailable' })
+    return
+  }
   res.status(500).json({ error: 'Database error' })
 })
 
@@ -123,7 +227,7 @@ const server = app.listen(port, '0.0.0.0', () => {
 
 function shutdown() {
   server.close(() => {
-    db.end().finally(() => process.exit(0))
+    Promise.all([primary.end(), replica.end()]).finally(() => process.exit(0))
   })
 }
 
