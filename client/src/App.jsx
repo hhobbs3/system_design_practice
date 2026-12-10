@@ -67,15 +67,15 @@ export default function App() {
       <div className="sheet">
         <header className="mast">
           <div>
-            <p className="kicker">Replication</p>
+            <p className="kicker">Cache</p>
             <h1>
               <Link to="/">Directory</Link>
             </h1>
           </div>
-          <p className="kicker">primary writes, replica reads</p>
+          <p className="kicker">Redis, 60 second TTL</p>
         </header>
         <p className="lede">
-          nginx still sends each request to web1 or web2. Both servers write to postgres-primary and read from postgres-replica. The id below is the web server that answered this health check. A user list or profile also shows which database served the read.
+          nginx still sends each request to web1 or web2. A profile read checks Redis first. A miss loads the user from postgres-replica and stores the row for 60 seconds. A hit is served from Redis. The id below is the web server that answered this health check. A profile shows X-Cache. The user list still reads the replica and shows X-Db-Role.
         </p>
         <ServerCap />
         <Routes>

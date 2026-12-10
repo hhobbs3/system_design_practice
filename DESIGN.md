@@ -6,7 +6,7 @@ The chapter starts with one server and adds a component at a time until the syst
 
 Everything runs on your machine with [Docker Desktop](https://www.docker.com/products/docker-desktop/) and Docker Compose. There is no paid hosting. DNS, a load balancer, a database, a cache, a CDN, a queue, and metrics all have a local stand-in that behaves like the component in the book.
 
-Current step: **5 — Database replication**. Steps 6–12 are still plans.
+Current step: **6 — Cache**. Steps 7–12 are still plans.
 
 ## How we will work
 
@@ -18,7 +18,7 @@ Current step: **5 — Database replication**. Steps 6–12 are still plans.
 
 ## Run
 
-Current step: **5 — Database replication**. Docker Desktop has to be running. Instructions for this step are in [README.md](README.md).
+Current step: **6 — Cache**. Docker Desktop has to be running. Instructions for this step are in [README.md](README.md).
 
 ```powershell
 docker compose up --build
@@ -29,7 +29,7 @@ docker compose up --build
 - API: http://localhost:8080/api/users/12
 - Health: http://localhost:8080/health
 
-`docker compose ps` shows `lb`, `web1`, `web2`, `postgres-primary`, and `postgres-replica`. Only `lb` (nginx) publishes port `8080`. Writes go to the primary. Reads go to the replica (`X-Db-Role: replica`) and fall back to the primary if the replica is stopped (`X-Db-Fallback: replica`). `scripts/promote-replica.ps1` stops the primary and promotes the replica. `web1` and `web2` share one image and publish no host port. Every response includes `X-Server-Id`. Each web container is still limited to `0.50` CPU and `128M`. Neither Postgres service publishes a host port. `docker compose down` leaves both database volumes. `docker compose down -v` drops them, and the next start runs the schema and seed again, including user 12 (John Smith).
+`docker compose ps` shows `lb`, `web1`, `web2`, `redis`, `postgres-primary`, and `postgres-replica`. Only `lb` (nginx) publishes port `8080`. `GET /api/users/:id` checks Redis first (`X-Cache: HIT` or `MISS`, 60 second TTL). A miss reads the replica and stores the row. A hit does not query a database. Update and delete remove that key. If Redis is stopped, the profile still comes from the database. Writes go to the primary. The user list, and a profile miss, use the replica (`X-Db-Role: replica`) and fall back to the primary if the replica is stopped (`X-Db-Fallback: replica`). `scripts/promote-replica.ps1` stops the primary and promotes the replica. `web1` and `web2` share one image and publish no host port. Every response includes `X-Server-Id`. Each web container is still limited to `0.50` CPU and `128M`. Redis and both Postgres services publish no host port. Redis keeps at most 32mb and evicts with `allkeys-lru`. `docker compose down` leaves both database volumes and drops the cache with the Redis container. `docker compose down -v` drops the database volumes too, and the next start runs the schema and seed again, including user 12 (John Smith).
 
 Stop with Ctrl+C.
 
@@ -363,6 +363,6 @@ Confirmed for this chapter:
 
 ## Next action
 
-Step 5 is the system you can run. Step 6 (cache) waits until you ask for it.
+Step 6 is the system you can run. Step 7 (CDN) waits until you ask for it.
 
-Suggested commit for this step: `Replicate PostgreSQL and split reads from writes`
+Suggested commit for this step: `Add a Redis read-through cache for user profiles`

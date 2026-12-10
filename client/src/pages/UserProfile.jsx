@@ -12,11 +12,11 @@ function sameUser(left, right) {
 async function readUntilCaughtUp(id, written) {
   let last = null
   for (let attempt = 0; attempt < 8; attempt += 1) {
-    last = await getUser(id)
-    if (last.fallback || sameUser(last.user, written)) return last
+    last = await getUser(id, { bypassCache: true })
+    if (last.fallback || sameUser(last.user, written)) break
     await new Promise((resolve) => setTimeout(resolve, 150))
   }
-  return last
+  return getUser(id)
 }
 
 export default function UserProfile() {
@@ -44,7 +44,7 @@ export default function UserProfile() {
       .then((read) => {
         if (cancelled) return
         setUser(read.user)
-        setSource(readSource(read.role, read.fallback))
+        setSource(readSource(read.role, read.fallback, read.cache))
         document.title = read.user ? `${read.user.firstName} ${read.user.lastName}` : 'Directory'
       })
       .catch((err) => {
@@ -59,9 +59,13 @@ export default function UserProfile() {
     const saved = await updateUser(id, input)
     const read = await readUntilCaughtUp(id, saved)
     setUser(read.user)
-    setSource(readSource(read.role, read.fallback))
+    setSource(readSource(read.role, read.fallback, read.cache))
     setEditing(false)
-    setNotice('Saved on the primary. The profile reloaded from the read path.')
+    setNotice(
+      read.cache === 'HIT'
+        ? 'Saved on the primary. This reload was served from Redis.'
+        : 'Saved on the primary. The cached profile was removed, and this reload was a miss.',
+    )
     document.title = read.user ? `${read.user.firstName} ${read.user.lastName}` : 'Directory'
   }
 

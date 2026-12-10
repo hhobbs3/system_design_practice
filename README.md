@@ -1,17 +1,14 @@
 # Directory
 
-A user directory behind an nginx load balancer. Two web servers share one image. Writes go to a PostgreSQL primary. Reads go to a streaming replica, and fall back to the primary if that replica is down.
+A user directory behind an nginx load balancer. Two web servers share one image, one Redis cache, and one PostgreSQL pair. A profile read checks Redis first. A miss loads the user from the replica and stores it for 60 seconds. Writes go to the primary, and an edit or delete drops the cached profile.
 
-This is step 5 of a local walkthrough of Chapter 1 in *System Design Interview* by Alex Xu (ByteByteGo). The full sequence, from a single server through replication, cache, and sharding, is in [DESIGN.md](DESIGN.md).
+This is step 6 of a local walkthrough of Chapter 1 in *System Design Interview* by Alex Xu (ByteByteGo). The full sequence, from a single server through replication, cache, and sharding, is in [DESIGN.md](DESIGN.md).
 
 ## Run
 
 [Docker Desktop](https://www.docker.com/products/docker-desktop/) has to be running.
 
-Step 4 used a service named `postgres`. If that container is still around, remove it before starting this step. The new volumes start empty, so the schema and seed run again.
-
 ```powershell
-docker compose down --remove-orphans
 docker compose up --build
 ```
 
@@ -22,31 +19,97 @@ docker compose up --build
 | Same user as JSON | http://localhost:8080/api/users/12 |
 | The server that answered | http://localhost:8080/health |
 
-`docker compose ps` shows five services. `lb` publishes port `8080` and proxies to the web tier. `web1` and `web2` publish nothing: only containers on the Compose network can reach them. `postgres-primary` and `postgres-replica` are the same, at `postgres-primary:5432` and `postgres-replica:5432`. Each web log says it connected to the primary and to the replica. The primary log shows the schema and seed on a fresh data volume. The replica log shows a base backup, then Postgres starting in recovery.
+`docker compose ps` shows six services. `lb` publishes port `8080` and proxies to the web tier. `web1` and `web2` publish nothing: only containers on the Compose network can reach them. `redis` is the same, at `redis:6379`. `postgres-primary` and `postgres-replica` listen at `postgres-primary:5432` and `postgres-replica:5432`. Each web log says it connected to the primary, to the replica, and to Redis.
 
-The home page reads `/health` and shows `X-Server-Id`. The user list and a profile show `X-Db-Role` for that read. Reload the page and the server id changes between `web1` and `web2`. The database role stays `replica` while both databases are up.
+The home page reads `/health` and shows `X-Server-Id`. The user list shows `X-Db-Role` for that read. A profile shows `X-Cache`. Reload the page and the server id changes between `web1` and `web2`.
 
-Stop the foreground process with Ctrl+C. `docker compose down` removes the containers and leaves the named volumes `postgres_primary_data` and `postgres_replica_data`, so the next start serves the same rows and does not clone the primary again. `docker compose down -v` deletes those volumes. The next start creates empty databases, runs `db/schema.sql` and `db/seed.sql` on the primary, and clones that into the replica.
+Stop the foreground process with Ctrl+C. `docker compose down` removes the containers and leaves the named volumes `postgres_primary_data` and `postgres_replica_data`. Redis has no volume, so the cache disappears with its container. `docker compose down -v` also deletes the database volumes. The next start creates empty databases, runs `db/schema.sql` and `db/seed.sql` on the primary, and clones that into the replica.
 
 After a code change, run `docker compose up --build` so the web image is rebuilt.
 
-## Writes on the primary, reads on the replica
+## Read-through cache
 
-Most requests read. The primary accepts `POST`, `PUT`, and `DELETE`. `GET /api/users` and `GET /api/users/:id` use the replica. Streaming replication copies the primary's write-ahead log to the replica, which applies it and serves the new row. The copy is asynchronous: a read can still show the previous row for a moment after a write. On this machine that gap is usually a fraction of a second. The profile page waits briefly for the replica to catch up before it replaces the form with the read.
+`GET /api/users/:id` looks in Redis before it touches a database. The key is `user:12` for John Smith. A miss runs the same read as before: the replica, or the primary if the replica is down. The API then stores that JSON for 60 seconds. The next request for that id is a hit, and that request does not open a database connection.
 
-Every API response names the database that did the work:
+The user list is not cached. `GET /api/users` still reads the replica on every call.
 
 ```powershell
 curl.exe -sI http://localhost:8080/api/users/12
+curl.exe -sI http://localhost:8080/api/users/12
 ```
 
-`X-Db-Role` is `replica`. `X-Server-Id` is still `web1` or `web2`.
+The first response has `X-Cache: MISS` and `X-Db-Role: replica`. The second has `X-Cache: HIT` and no `X-Db-Role`. `X-Server-Id` can still change between the two, because `web1` and `web2` share the one Redis.
 
-Edit John Smith from http://localhost:8080/users/12. Change the first name and save. That `PUT` is handled by the primary (`X-Db-Role: primary` on the response). The page then reloads the profile from the read path. The replica has the new name once it applies the log:
+The stored copy and its remaining life:
 
 ```powershell
-docker compose exec postgres-replica psql -U directory -d directory -c "SELECT first_name FROM users WHERE id = 12;"
+docker compose exec redis redis-cli GET user:12
+docker compose exec redis redis-cli TTL user:12
 ```
+
+`TTL` is a number of seconds at or under 60. After it reaches 0 the key is gone, and the next profile read is a miss again.
+
+A hit leaves the replica idle. Warm the key with the two requests above, then stop the replica and request the profile again:
+
+```powershell
+docker compose stop postgres-replica
+curl.exe -sI http://localhost:8080/api/users/12
+```
+
+`X-Cache` stays `HIT`. There is no `X-Db-Fallback`, because the replica was not asked. Start it again when you want misses to use it:
+
+```powershell
+docker compose start postgres-replica
+```
+
+Redis holds at most 32mb. The policy is `allkeys-lru`: once that limit is reached, Redis removes the least recently used key to make room. Five profiles will not fill it. The setting is on the service:
+
+```powershell
+docker compose exec redis redis-cli CONFIG GET maxmemory
+docker compose exec redis redis-cli CONFIG GET maxmemory-policy
+```
+
+`maxmemory` is `33554432`. `maxmemory-policy` is `allkeys-lru`.
+
+## After an edit or a delete
+
+Edit John Smith from http://localhost:8080/users/12. Change the first name and save. The `PUT` runs on the primary (`X-Db-Role: primary`) and deletes `user:12` from Redis. The page waits until the replica has the new row, then loads the profile through the cache. That load is a miss. The line under the name says `X-Cache: MISS`. Reload the profile and it says `X-Cache: HIT` with the new name.
+
+The same sequence with curl, after a save from the page or with a `PUT` of your own:
+
+```powershell
+curl.exe -sI http://localhost:8080/api/users/12
+curl.exe -sI http://localhost:8080/api/users/12
+```
+
+Miss, then hit. `docker compose exec redis redis-cli GET user:12` prints the new JSON. Put the name back with the same `PUT` and `"firstName":"John"`, or reset both database volumes with `docker compose down -v`.
+
+Delete is on the edit form and also deletes the Redis key, so a deleted user is not served from the cache. The key is `user:` plus the id. A miss for an unknown id is not stored: the next request for that id asks the database again.
+
+Add a user from the list page. The new id is chosen on the primary. The profile URL misses the cache, reads the replica, and stores the new row.
+
+## When Redis stops
+
+The profile still loads. The cache is a copy, and the row is in PostgreSQL.
+
+```powershell
+docker compose stop redis
+curl.exe -sI http://localhost:8080/api/users/12
+```
+
+`X-Cache` is `MISS` and `X-Db-Role` is `replica` (or `primary` with `X-Db-Fallback: replica` if the replica is stopped too). The site still lists and edits users. An edit while Redis is stopped still commits on the primary. There is no key to delete until Redis is back, and a stopped Redis kept nothing: the service has no snapshot and no volume.
+
+```powershell
+docker compose start redis
+```
+
+The next profile read is a miss that fills the cache. The one after that is a hit.
+
+Stopping `web1` still leaves the site on `web2`. Stopping `lb` takes the site down, because nothing else publishes port `8080`.
+
+## Writes on the primary, reads on the replica
+
+The primary accepts `POST`, `PUT`, and `DELETE`. `GET /api/users` uses the replica. `GET /api/users/:id` uses the replica only on a cache miss. Streaming replication copies the primary's write-ahead log to the replica, which applies it and serves the new row. The copy is asynchronous: a read can still show the previous row for a moment after a write. On this machine that gap is usually a fraction of a second. The profile page checks the replica before it stores the new profile in Redis, so the cached copy is the updated row.
 
 The primary shows the replica connection:
 
@@ -54,30 +117,27 @@ The primary shows the replica connection:
 docker compose exec postgres-primary psql -U directory -d directory -c "SELECT application_name, state, sync_state FROM pg_stat_replication;"
 ```
 
-`application_name` is `postgres-replica`, `state` is `streaming`, and `sync_state` is `async`. Put the name back with the same `PUT` and `"firstName":"John"`, or reset both volumes with `docker compose down -v`.
-
-Add a user from the list page. The new id is chosen on the primary. The profile URL loads that user from the replica. Delete is on the edit form and also runs on the primary.
+`application_name` is `postgres-replica`, `state` is `streaming`, and `sync_state` is `async`.
 
 There is one primary and one replica. The app does not write to both, and it does not do circular replication.
 
 ## When the replica stops
 
-Reads are supposed to keep working. Stop the replica and request the user again:
+Cache misses are supposed to keep working. With Redis empty, or after a miss, stop the replica and request the user again:
 
 ```powershell
+docker compose exec redis redis-cli DEL user:12
 docker compose stop postgres-replica
 curl.exe -sI http://localhost:8080/api/users/12
 ```
 
-`X-Db-Role` is `primary` and `X-Db-Fallback` is `replica`. The page says the replica is unavailable. The first read after the stop can take about a second: that is the read pool giving up on the replica before it uses the primary. The site still lists and edits users. Those writes sit on the primary, and the replication slot holds the log until the replica is back.
+`X-Cache` is `MISS`, `X-Db-Role` is `primary`, and `X-Db-Fallback` is `replica`. The page says the replica is unavailable. The first read after the stop can take about a second: that is the read pool giving up on the replica before it uses the primary. That response is stored in Redis, so the next profile load is a hit. The site still lists and edits users. Those writes sit on the primary, and the replication slot holds the log until the replica is back.
 
 ```powershell
 docker compose start postgres-replica
 ```
 
-The replica uses the data volume it already has and streams what it missed. It does not clone again. After it is accepting connections, `X-Db-Role` on a read is `replica` again. Don't leave the replica stopped across a long stretch of writes. The slot keeps the primary's log until the replica has applied it.
-
-Stopping `web1` still leaves the site on `web2`, as in the load-balancer step. Stopping `lb` takes the site down, because nothing else publishes port `8080`.
+The replica uses the data volume it already has and streams what it missed. It does not clone again. After it is accepting connections, a profile miss has `X-Db-Role: replica` again. Don't leave the replica stopped across a long stretch of writes. The slot keeps the primary's log until the replica has applied it.
 
 ## When the primary stops
 
@@ -91,7 +151,7 @@ From the repo root:
 
 The script prints `pg_is_in_recovery()` (`t` means replica), stops `postgres-primary`, and runs `pg_promote()` on `postgres-replica`. The flag flips to `f`. That server is now a primary and will not follow the old one again.
 
-Reads still use `postgres-replica`, so the site keeps loading. Writes still use `postgres-primary`, which is stopped, so an edit returns `503` and `{ "error": "Primary is unavailable" }`. Rebuild the pair (this deletes both database volumes):
+Profile misses and the user list still use `postgres-replica`, so the site keeps loading. A cached profile is served from Redis. Writes still use `postgres-primary`, which is stopped, so an edit returns `503` and `{ "error": "Primary is unavailable" }`. Rebuild the pair (this deletes both database volumes and the cache):
 
 ```powershell
 docker compose down -v
@@ -107,17 +167,19 @@ cpus: "0.50"
 memory: 128M
 ```
 
-`/health` reads those caps from the container that answered. It does not query either database. Raising `cpus` or `memory` makes one box bigger. A second server is the other direction. Two capped servers, plus a replica for reads, are the capacity this step adds.
+`/health` reads those caps from the container that answered. It does not query Redis or either database. Raising `cpus` or `memory` makes one box bigger. A second server is the other direction. Two capped servers, a replica for reads, and a cache for repeated profile reads, are the capacity this step adds.
 
 `docker stats --no-stream` prints each web container’s memory cap in the `LIMIT` column.
 
-## Why this stays on SQL
+## Why this stays on SQL, and why the cache is a copy
 
-A user, one address, and zero or more phone numbers are related rows with a fixed shape. The profile response is a join. The table is small, and nothing about it is a blob, a document, or a latency-critical key lookup. A relational database is the ordinary choice here. The primary and the replica are that same database, split so reads can scale and a dead replica is not a dead site. Cache, sessions, and sharding come in later steps, when the chapter introduces them.
+A user, one address, and zero or more phone numbers are related rows with a fixed shape. The profile response is a join. The table is small, and nothing about it is a blob, a document, or a latency-critical key lookup. A relational database is the ordinary choice here. The primary and the replica are that same database, split so reads can scale and a dead replica is not a dead site.
+
+Redis stores one profile response for 60 seconds, or until the key is the least recently used key in a full 32mb cache, or until an edit or delete removes it. PostgreSQL still holds the users, addresses, and phone numbers. The next miss loads the row from the database and fills the cache again. Sessions and sharding come in later steps, when the chapter introduces them.
 
 ## Architecture
 
-A browser resolves `localhost` and sends HTTP to nginx. nginx forwards the request to `web1` or `web2`. That process serves the React app and the JSON API. A write uses `postgres-primary`. A read uses `postgres-replica`, unless that connection fails, in which case the same query runs on the primary. The primary streams its write-ahead log to the replica.
+A browser resolves `localhost` and sends HTTP to nginx. nginx forwards the request to `web1` or `web2`. That process serves the React app and the JSON API. A profile read checks Redis. A hit returns the stored JSON. A miss uses `postgres-replica`, unless that connection fails, in which case the same query runs on the primary, and the result is stored for 60 seconds. A write uses `postgres-primary`, and an update or delete removes the Redis key. The primary streams its write-ahead log to the replica. The user list always uses the replica path and is not stored in Redis.
 
 ```mermaid
 flowchart LR
@@ -125,16 +187,19 @@ flowchart LR
   lb["nginx :8080"]
   web1["web1, 0.50 CPU, 128 MB"]
   web2["web2, 0.50 CPU, 128 MB"]
+  redis[("Redis")]
   primary[("postgres-primary")]
   replica[("postgres-replica")]
 
   browser --> lb
   lb --> web1
   lb --> web2
+  web1 --> redis
+  web2 --> redis
   web1 -->|writes| primary
   web2 -->|writes| primary
-  web1 -->|reads| replica
-  web2 -->|reads| replica
+  web1 -->|miss or list| replica
+  web2 -->|miss or list| replica
   primary -->|WAL| replica
 ```
 
@@ -142,27 +207,28 @@ flowchart LR
 
 1. Set `X-Server-Id` to this container’s `SERVER_NAME`.
 2. `GET /health` returns that name, the process RSS, and the container CPU and memory limits.
-3. `GET /api/users` and `GET /api/users/:id` read the replica and return JSON. `X-Db-Role` is `replica`, or `primary` with `X-Db-Fallback: replica` when the replica did not answer.
-4. `POST /api/users`, `PUT /api/users/:id`, and `DELETE /api/users/:id` write the primary. `X-Db-Role` is `primary`.
-5. Any other path that matches a built file (the React app, CSS, JS) is returned as that file.
-6. Any other non-API path gets `index.html`. The React router then renders the list or a profile. A direct visit to `/users/12` works because of this.
+3. `GET /api/users` reads the replica and returns JSON. `X-Db-Role` is `replica`, or `primary` with `X-Db-Fallback: replica` when the replica did not answer.
+4. `GET /api/users/:id` checks Redis. A hit returns the stored profile with `X-Cache: HIT`. A miss reads the replica, or the primary when the replica did not answer, stores the user for 60 seconds, and returns it with `X-Cache: MISS`.
+5. `POST /api/users`, `PUT /api/users/:id`, and `DELETE /api/users/:id` write the primary. `X-Db-Role` is `primary`. The update and the delete also remove that user's Redis key.
+6. Any other path that matches a built file (the React app, CSS, JS) is returned as that file.
+7. Any other non-API path gets `index.html`. The React router then renders the list or a profile. A direct visit to `/users/12` works because of this.
 
-The image build does the split once: the Dockerfile compiles the React app, then the runtime image runs Node with those static files and the API. `web1` and `web2` run that image. Each opens a pool to `DATABASE_WRITE_URL` and a pool to `DATABASE_READ_URL`. Schema and seed belong to the primary, in `db/schema.sql` and `db/seed.sql`, which Postgres runs only when the primary volume is empty. `db/primary-init.sh` creates the `replicator` role on that same first start. `db/replica-entrypoint.sh` clones the primary into the replica volume if that volume is empty, then starts Postgres as a hot standby.
+The image build does the split once: the Dockerfile compiles the React app, then the runtime image runs Node with those static files and the API. `web1` and `web2` run that image. Each opens a pool to `DATABASE_WRITE_URL`, a pool to `DATABASE_READ_URL`, and a client to `REDIS_URL`. Schema and seed belong to the primary, in `db/schema.sql` and `db/seed.sql`, which Postgres runs only when the primary volume is empty. `db/primary-init.sh` creates the `replicator` role on that same first start. `db/replica-entrypoint.sh` clones the primary into the replica volume if that volume is empty, then starts Postgres as a hot standby.
 
 ## API
 
-Every response includes `X-Server-Id: web1` or `X-Server-Id: web2`. API responses also include `X-Db-Role`.
+Every response includes `X-Server-Id: web1` or `X-Server-Id: web2`. API responses that used a database include `X-Db-Role`. Profile reads include `X-Cache`.
 
-| Method and path | Database | Result |
+| Method and path | Where it reads or writes | Result |
 | --- | --- | --- |
 | `GET /health` | neither | The answering server’s name, process RSS, and CPU and memory limits |
 | `GET /api/users` | replica | Every user, ordered by last name, then first name |
-| `GET /api/users/12` | replica | One user |
-| `GET /api/users/999` | replica | `404` and `{ "error": "User not found" }` |
+| `GET /api/users/12` | Redis, then the replica on a miss | One user. `X-Cache` is `HIT` or `MISS` |
+| `GET /api/users/999` | Redis, then the replica on a miss | `404` and `{ "error": "User not found" }`. A missing user is not stored |
 | `GET /api/users/abc` | neither | `400` and `{ "error": "User id must be a number" }` |
 | `POST /api/users` | primary | `201` and the created user. The id is assigned on the primary |
-| `PUT /api/users/12` | primary | The updated user |
-| `DELETE /api/users/12` | primary | `204` and an empty body |
+| `PUT /api/users/12` | primary, then Redis `DEL` | The updated user. The cached profile is removed |
+| `DELETE /api/users/12` | primary, then Redis `DEL` | `204` and an empty body. The cached profile is removed |
 
 `POST` and `PUT` take a JSON body:
 
@@ -204,14 +270,15 @@ Seeded users:
 | 24 | Priya Raman | San Jose |
 | 12 | John Smith | New York |
 
-The application role is `directory` with password `directory`. The replica connects as `replicator` with password `replicator`. Both passwords are only for this local Compose network. Neither Postgres service is reachable from the host.
+The application role is `directory` with password `directory`. The replica connects as `replicator` with password `replicator`. Redis has no password. All of these are only for this local Compose network. Redis and both Postgres services are unreachable from the host.
 
 ## Layout
 
 | Path | Role |
 | --- | --- |
 | `client/` | React + Vite source. The image build emits the static site. |
-| `server/src/index.js` | The HTTP server, `X-Server-Id`, `X-Db-Role`, and the user routes |
+| `server/src/index.js` | The HTTP server, `X-Server-Id`, `X-Db-Role`, `X-Cache`, and the user routes |
+| `server/src/cache.js` | Read-through Redis cache, 60 second TTL, and invalidation |
 | `server/src/db.js` | Reads, writes, and replica fallback |
 | `server/src/userInput.js` | Checks a create or update body |
 | `nginx/nginx.conf` | The load balancer. Port 8080 on the host, web servers on the Compose network |
@@ -221,5 +288,5 @@ The application role is `directory` with password `directory`. The replica conne
 | `db/replica-entrypoint.sh` | Clone the primary, then run as a hot standby |
 | `scripts/promote-replica.ps1` | Stop the primary and promote the replica |
 | `Dockerfile` | Multi-stage image: build the client, then run the server. `web1` and `web2` both run it |
-| `docker-compose.yml` | `lb` on port `8080`, `web1` and `web2` with a CPU and memory cap and no host port, primary and replica with no published port |
+| `docker-compose.yml` | `lb` on port `8080`, `web1` and `web2` with a CPU and memory cap and no host port, Redis, and a primary and replica with no published port |
 | `DESIGN.md` | Later steps in the chapter |

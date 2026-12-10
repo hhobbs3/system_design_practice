@@ -32,7 +32,7 @@ if ($recovery -notmatch "f") {
 
 Write-Host ""
 Write-Host "postgres-replica is now a primary. It will not catch up from postgres-primary again."
-Write-Host "Reads still go to postgres-replica. Writes still go to postgres-primary, which is stopped, so an edit fails."
+Write-Host "List reads, and profile reads that miss Redis, still use postgres-replica. A cached profile is served from Redis. Writes still go to postgres-primary, which is stopped, so an edit fails."
 Write-Host "Rebuild the replicated pair (this deletes both database volumes):"
 Write-Host "  docker compose down -v"
 Write-Host "  docker compose up --build"

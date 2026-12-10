@@ -14,17 +14,18 @@ async function request(path, options = {}) {
 
   const role = response.headers.get('X-Db-Role')
   const fallback = response.headers.get('X-Db-Fallback')
-  if (response.status === 204) return { body: null, role, fallback }
+  const cache = response.headers.get('X-Cache')
+  if (response.status === 204) return { body: null, role, fallback, cache }
 
   const body = await response.json().catch(() => null)
-  if (response.status === 404) return { body: null, role, fallback }
+  if (response.status === 404) return { body: null, role, fallback, cache }
   if (!response.ok) {
     const message = body && typeof body.error === 'string'
       ? body.error
       : `The server returned ${response.status}`
     throw new Error(message)
   }
-  return { body, role, fallback }
+  return { body, role, fallback, cache }
 }
 
 export async function getUsers() {
@@ -33,11 +34,14 @@ export async function getUsers() {
   return { users: body, role, fallback }
 }
 
-export function getUser(id) {
-  return request(`/api/users/${id}`).then(({ body, role, fallback }) => ({
+export function getUser(id, { bypassCache = false } = {}) {
+  return request(`/api/users/${id}`, {
+    headers: bypassCache ? { 'X-Cache-Bypass': '1' } : {},
+  }).then(({ body, role, fallback, cache }) => ({
     user: body,
     role,
     fallback,
+    cache,
   }))
 }
 

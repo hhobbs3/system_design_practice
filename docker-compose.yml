@@ -19,6 +19,7 @@ services:
     environment:
       DATABASE_WRITE_URL: postgres://directory:directory@postgres-primary:5432/directory
       DATABASE_READ_URL: postgres://directory:directory@postgres-replica:5432/directory
+      REDIS_URL: redis://redis:6379
       SERVER_NAME: web1
     deploy:
       resources:
@@ -36,6 +37,8 @@ services:
         condition: service_healthy
       postgres-replica:
         condition: service_healthy
+      redis:
+        condition: service_healthy
 
   web2:
     <<: *web
@@ -43,7 +46,28 @@ services:
     environment:
       DATABASE_WRITE_URL: postgres://directory:directory@postgres-primary:5432/directory
       DATABASE_READ_URL: postgres://directory:directory@postgres-replica:5432/directory
+      REDIS_URL: redis://redis:6379
       SERVER_NAME: web2
+
+  # Profile cache. allkeys-lru drops the least recently used key once the
+  # 32mb maxmemory is full. PostgreSQL still holds every user row.
+  redis:
+    image: redis:7.4-alpine
+    command:
+      - redis-server
+      - --maxmemory
+      - 32mb
+      - --maxmemory-policy
+      - allkeys-lru
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
 
   # TCP health check: the init server listens on a socket only, so this stays
   # unhealthy until the real primary is up and the seed has been applied.
