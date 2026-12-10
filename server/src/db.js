@@ -1,4 +1,5 @@
 import pg from 'pg'
+import { log } from './log.js'
 import { photoPaths } from './photos.js'
 
 const { Pool } = pg
@@ -41,7 +42,7 @@ export function openPool(connectionString, role) {
     application_name: `directory-${role}`,
   })
   pool.on('error', (err) => {
-    console.error(`postgres ${role} pool error: ${err.message}`)
+    log('error', 'postgres pool error', { site: process.env.SITE, role, error: err.message })
   })
   return pool
 }
@@ -84,7 +85,11 @@ export async function openDatabase(connectionString, role) {
   while (Date.now() - started < 30_000) {
     try {
       const { rows } = await pool.query('SELECT COUNT(*)::int AS count FROM users')
-      console.log(`connected to ${role} (${rows[0].count} users)`)
+      log('info', 'connected to postgres', {
+        site: process.env.SITE,
+        role,
+        users: rows[0].count,
+      })
       return pool
     } catch (err) {
       lastError = err
@@ -104,7 +109,7 @@ export async function withReplica(replica, primary, fn) {
     return { role: 'replica', fallback: false, result }
   } catch (err) {
     if (!isUnavailable(err)) throw err
-    console.error(`replica read failed (${err.message}); using primary`)
+    log('error', 'replica read failed', { site: process.env.SITE, error: err.message })
     const result = await fn(primary)
     return { role: 'primary', fallback: true, result }
   }

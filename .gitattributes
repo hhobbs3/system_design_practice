@@ -4,3 +4,7 @@ edge/nginx.conf text eol=lf
 origin/nginx.conf text eol=lf
 router/nginx.conf text eol=lf
 *.sh text eol=lf
+observability/** text eol=lf
+rabbitmq/** text eol=lf
+ci/** text eol=lf
+.github/** text eol=lf

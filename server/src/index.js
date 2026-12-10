@@ -1,7 +1,10 @@
+import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import express from 'express'
+import { log } from './log.js'
+import { openMetrics } from './metrics.js'
 import {
   applyRemote,
   createUser,
@@ -144,15 +147,17 @@ function markRole(res, role, fallback) {
 }
 
 if (!writeUrl || !readUrl || !redisUrl || !replicateToken || !originUrl || !originToken || !rabbitUrl) {
-  console.error('DATABASE_WRITE_URL, DATABASE_READ_URL, REDIS_URL, REPLICATE_TOKEN, ORIGIN_URL, ORIGIN_TOKEN, and RABBITMQ_URL are required')
+  log('error', 'missing configuration', {
+    error: 'DATABASE_WRITE_URL, DATABASE_READ_URL, REDIS_URL, REPLICATE_TOKEN, ORIGIN_URL, ORIGIN_TOKEN, and RABBITMQ_URL are required',
+  })
   process.exit(1)
 }
 if (site !== 'east' && site !== 'west') {
-  console.error('SITE must be east or west')
+  log('error', 'missing configuration', { error: 'SITE must be east or west' })
   process.exit(1)
 }
 if (sessionStoreName !== 'redis' && sessionStoreName !== 'memory') {
-  console.error('SESSION_STORE must be redis or memory')
+  log('error', 'missing configuration', { error: 'SESSION_STORE must be redis or memory' })
   process.exit(1)
 }
 
@@ -161,20 +166,45 @@ await ensurePhotoColumns(primary)
 const replica = openPool(readUrl, 'replica')
 try {
   const { rows } = await replica.query('SELECT pg_is_in_recovery() AS recovery')
-  console.log(`connected to replica (in recovery: ${rows[0].recovery})`)
+  log('info', 'connected to replica', { serverId: serverName, site, recovery: rows[0].recovery })
 } catch (err) {
-  console.error(`replica not ready at startup (${err.message}); reads will use the primary until it is`)
+  log('error', 'replica not ready', { serverId: serverName, site, error: err.message })
 }
 const cache = await openCache(redisUrl)
 const sessions = openSessions({ store: sessionStoreName, serverName, site, redis: cache })
+const metrics = openMetrics({ sessions, site, serverName })
 
 const app = express()
 app.set('json spaces', 2)
 
-// The load balancer spreads requests. This header names the server that handled the one in hand.
-app.use((_req, res, next) => {
+// Health checks and scrapes stay out of the request log and the request rate.
+const quietPaths = new Set(['/health', '/metrics'])
+
+app.use((req, res, next) => {
+  const header = req.get('X-Request-Id')
+  const requestId = header && /^[A-Za-z0-9._-]{1,128}$/.test(header) ? header : randomUUID()
+  req.requestId = requestId
+  res.set('X-Request-Id', requestId)
   res.set('X-Server-Id', serverName)
   res.set('X-Site', site)
+  const start = process.hrtime.bigint()
+  res.on('finish', () => {
+    if (quietPaths.has(req.path)) return
+    const latencyMs = Math.round(Number(process.hrtime.bigint() - start) / 1e5) / 10
+    const status = res.statusCode
+    const level = status >= 500 ? 'error' : status >= 400 ? 'warn' : 'info'
+    log(level, 'request', {
+      requestId,
+      serverId: serverName,
+      site,
+      method: req.method,
+      path: req.path,
+      status,
+      latencyMs,
+    })
+    metrics.httpRequests.inc({ method: req.method, status: String(status) })
+    metrics.httpDuration.observe({ method: req.method }, latencyMs / 1000)
+  })
   next()
 })
 
@@ -194,6 +224,16 @@ app.get('/health', (_req, res) => {
     },
     cpuLimit: readCpuLimit(),
   })
+})
+
+app.get('/metrics', async (_req, res) => {
+  try {
+    res.set('Content-Type', metrics.register.contentType)
+    res.end(await metrics.register.metrics())
+  } catch (err) {
+    log('error', 'metrics failed', { serverId: serverName, site, error: err.message })
+    if (!res.headersSent) res.status(500).end()
+  }
 })
 
 // The cookie is an id. The session record is in the shared store, so whichever
@@ -242,7 +282,13 @@ app.post('/api/session', express.json({ limit: '32kb' }), async (req, res, next)
     const previous = readSessionCookie(req, sessions)
     if (previous.id) await deleteSession(sessions, previous.id)
     const created = await createSession(sessions, parsed.value)
-    console.log(`session for user ${created.userId} created on ${created.createdBy} (${sessions.store})`)
+    log('info', 'session created', {
+      requestId: req.requestId,
+      serverId: serverName,
+      site,
+      userId: created.userId,
+      store: sessions.store,
+    })
     res.set('Set-Cookie', sessionCookie(sessions, created.id))
     res.set('X-Session', 'HIT')
     res.set('X-Session-Created-By', created.createdBy)
@@ -290,12 +336,33 @@ app.post('/internal/replicate', express.json({ limit: '32kb' }), async (req, res
     const result = await applyRemote(primary, parsed.value)
     if (result.applied && result.user) {
       await setCachedUser(cache, result.user.id, result.user)
-      console.log(`applied ${parsed.value.op} user ${parsed.value.userId} from ${parsed.value.originSite}`)
+      log('info', 'applied replicate', {
+        requestId: req.requestId,
+        serverId: serverName,
+        site,
+        op: parsed.value.op,
+        userId: parsed.value.userId,
+        originSite: parsed.value.originSite,
+      })
     } else if (result.applied) {
       await invalidateUser(cache, parsed.value.userId)
-      console.log(`applied delete user ${parsed.value.userId} from ${parsed.value.originSite}`)
+      log('info', 'applied replicate', {
+        requestId: req.requestId,
+        serverId: serverName,
+        site,
+        op: 'delete',
+        userId: parsed.value.userId,
+        originSite: parsed.value.originSite,
+      })
     } else {
-      console.log(`skipped ${parsed.value.op} user ${parsed.value.userId} from ${parsed.value.originSite}`)
+      log('info', 'skipped replicate', {
+        requestId: req.requestId,
+        serverId: serverName,
+        site,
+        op: parsed.value.op,
+        userId: parsed.value.userId,
+        originSite: parsed.value.originSite,
+      })
     }
     res.status(204).end()
   } catch (err) {
@@ -319,7 +386,7 @@ app.post('/internal/photos/:id/ready', express.json({ limit: '4kb' }), async (re
       return
     }
     await setCachedUser(cache, id, user)
-    console.log(`photo ready for user ${id} on ${site}`)
+    log('info', 'photo ready', { requestId: req.requestId, serverId: serverName, site, userId: id })
     res.status(204).end()
   } catch (err) {
     next(err)
@@ -344,7 +411,7 @@ app.post('/api/users', express.json({ limit: '32kb' }), async (req, res, next) =
   }
   try {
     const user = await createUser(primary, parsed.value, site)
-    console.log(`insert user ${user.id} on ${site} primary`)
+    log('info', 'insert user', { requestId: req.requestId, serverId: serverName, site, userId: user.id })
     markRole(res, 'primary', false)
     res.status(201).json(user)
   } catch (err) {
@@ -361,6 +428,7 @@ app.get('/api/users/:id', async (req, res, next) => {
     if (!bypass) {
       const cached = await getCachedUser(cache, id)
       if (cached.hit) {
+        metrics.cacheLookups.inc({ result: 'hit' })
         res.set('X-Cache', 'HIT')
         res.json(cached.user)
         return
@@ -369,6 +437,7 @@ app.get('/api/users/:id', async (req, res, next) => {
     const read = await withReplica(replica, primary, (pool) => getUserById(pool, id))
     markRole(res, read.role, read.fallback)
     res.set('X-Cache', 'MISS')
+    if (!bypass) metrics.cacheLookups.inc({ result: 'miss' })
     if (!read.result) {
       res.status(404).json({ error: 'User not found' })
       return
@@ -396,7 +465,7 @@ app.put('/api/users/:id', express.json({ limit: '32kb' }), async (req, res, next
       res.status(404).json({ error: 'User not found' })
       return
     }
-    console.log(`update user ${user.id} on ${site} primary`)
+    log('info', 'update user', { requestId: req.requestId, serverId: serverName, site, userId: user.id })
     markRole(res, 'primary', false)
     res.json(user)
   } catch (err) {
@@ -444,7 +513,7 @@ app.post('/api/users/:id/photo', express.raw({ type: () => true, limit: '5mb' })
       return
     }
     await setCachedUser(cache, id, user)
-    console.log(`published photo job for user ${id} on ${site}`)
+    log('info', 'published photo job', { requestId: req.requestId, serverId: serverName, site, userId: id })
     markRole(res, 'primary', false)
     res.status(202).json(user)
   } catch (err) {
@@ -463,7 +532,7 @@ app.delete('/api/users/:id', async (req, res, next) => {
       res.status(404).json({ error: 'User not found' })
       return
     }
-    console.log(`delete user ${id} on ${site} primary`)
+    log('info', 'delete user', { requestId: req.requestId, serverId: serverName, site, userId: id })
     markRole(res, 'primary', false)
     res.status(204).end()
   } catch (err) {
@@ -492,34 +561,54 @@ app.use((req, res) => {
   res.sendFile(path.join(staticDir, 'index.html'))
 })
 
-app.use((err, _req, res, _next) => {
+app.use((err, req, res, _next) => {
   if (err.type === 'entity.parse.failed') {
     res.status(400).json({ error: 'Request body must be JSON' })
     return
   }
   if (err.type === 'entity.too.large') {
-    const message = _req.path.endsWith('/photo')
+    const message = req.path.endsWith('/photo')
       ? 'Photo must be 5 MB or smaller'
       : 'Request body is too large'
     res.status(413).json({ error: message })
     return
   }
   if (err instanceof QueueUnavailable) {
-    console.error(`photo queue unavailable (${err.message})`)
+    log('error', 'photo queue unavailable', {
+      requestId: req.requestId,
+      serverId: serverName,
+      site,
+      error: err.message,
+    })
     res.status(503).json({ error: 'Queue is unavailable' })
     return
   }
   if (err instanceof OriginStoreError) {
-    console.error(`origin store failed (${err.message})`)
+    log('error', 'origin store failed', {
+      requestId: req.requestId,
+      serverId: serverName,
+      site,
+      error: err.message,
+    })
     res.status(502).json({ error: 'Origin did not store the photo' })
     return
   }
   if (err instanceof SessionStoreUnavailable) {
-    console.error(`session store unavailable (${err.message})`)
+    log('error', 'session store unavailable', {
+      requestId: req.requestId,
+      serverId: serverName,
+      site,
+      error: err.message,
+    })
     res.status(503).json({ error: 'Session store is unavailable' })
     return
   }
-  console.error(err)
+  log('error', 'request failed', {
+    requestId: req.requestId,
+    serverId: serverName,
+    site,
+    error: err.message,
+  })
   if (isUnavailable(err)) {
     res.status(503).json({ error: 'Primary is unavailable' })
     return
@@ -528,7 +617,7 @@ app.use((err, _req, res, _next) => {
 })
 
 const server = app.listen(port, '0.0.0.0', () => {
-  console.log(`web server listening on ${port} (${site})`)
+  log('info', 'web server listening', { serverId: serverName, site, port })
 })
 
 function shutdown() {
@@ -536,7 +625,7 @@ function shutdown() {
     try {
       closeCache(cache)
     } catch (err) {
-      console.error(`redis close failed (${err.message})`)
+      log('error', 'redis close failed', { serverId: serverName, site, error: err.message })
     }
     Promise.all([closeQueue(), primary.end(), replica.end()]).finally(() => process.exit(0))
   })

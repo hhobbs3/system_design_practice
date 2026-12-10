@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto'
+import { log } from './log.js'
 
 const ttlSeconds = 60 * 60
 
@@ -31,11 +32,11 @@ export function openSessions({ store, serverName, site, redis }) {
   if (site !== 'east' && site !== 'west') {
     throw new Error('SITE must be east or west')
   }
-  console.log(
-    store === 'memory'
-      ? `sessions are in memory on ${serverName} (${site})`
-      : `sessions are in redis for ${site}`,
-  )
+  log('info', store === 'memory' ? 'sessions are in memory' : 'sessions are in redis', {
+    serverId: serverName,
+    site,
+    store,
+  })
   return {
     store,
     serverName,
@@ -131,6 +132,34 @@ export async function deleteSession(sessions, id) {
 
 function redisKey(id) {
   return `session:${id}`
+}
+
+// The gauge on /metrics. Both web servers scan the same Redis, so the
+// dashboard keeps one value per site instead of adding the scrapes.
+export async function countSessions(sessions) {
+  if (sessions.store === 'memory') {
+    const now = Date.now()
+    let count = 0
+    for (const row of sessions.memory.values()) {
+      if (row.expiresAt > now) count += 1
+    }
+    return count
+  }
+  if (!sessions.redis?.isReady) return null
+  try {
+    const redis = sessions.redis.withAbortSignal(AbortSignal.timeout(2000))
+    let cursor = '0'
+    let count = 0
+    do {
+      const result = await redis.scan(cursor, { MATCH: 'session:*', COUNT: 100 })
+      cursor = String(result.cursor)
+      const keys = Array.isArray(result.keys) ? result.keys : []
+      count += keys.length
+    } while (cursor !== '0')
+    return count
+  } catch {
+    return null
+  }
 }
 
 async function command(client, fn) {

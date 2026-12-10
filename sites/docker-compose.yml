@@ -1,5 +1,5 @@
 # One site. East and west are this file run as two Compose projects.
-# Both run the image tag directory-web:step10.
+# Both run the image tag directory-web:step11.
 #
 #   $env:SITE = 'east'; $env:PEER = 'west'
 #   docker compose -p east -f sites/docker-compose.yml up --build -d
@@ -34,7 +34,7 @@ services:
   # SESSION_STORE=redis keeps the sign-in in this site's Redis. The in-memory
   # drill is docker-compose.sticky.yml beside this file.
   web1: &web
-    image: directory-web:step10
+    image: directory-web:step11
     build:
       context: ..
       target: web
@@ -42,8 +42,12 @@ services:
     # site is private to this project. backbone reaches RabbitMQ and the origin.
     # This service still publishes no host port.
     networks:
-      site: {}
-      backbone: {}
+      site:
+        aliases:
+          - site-web1
+      backbone:
+        aliases:
+          - ${SITE:?Set SITE to east or west}-web1
     environment: &web_env
       DATABASE_WRITE_URL: postgres://directory:directory@postgres-primary:5432/directory
       DATABASE_READ_URL: postgres://directory:directory@postgres-replica:5432/directory
@@ -80,11 +84,18 @@ services:
     environment:
       <<: *web_env
       SERVER_NAME: web2
+    networks:
+      site:
+        aliases:
+          - site-web2
+      backbone:
+        aliases:
+          - ${SITE:?Set SITE to east or west}-web2
 
   # Reads this site's outbox and POSTs it to the other site's load balancer.
   # The delay is the lag you can see: write here, then read there.
   sync:
-    image: directory-web:step10
+    image: directory-web:step11
     command: ["node", "src/sync.js"]
     networks:
       - site
@@ -174,6 +185,59 @@ services:
       timeout: 5s
       retries: 40
       start_period: 5s
+
+  # stub_status on the load balancer, port 9145, scraped from the backbone.
+  nginx-exporter:
+    image: nginx/nginx-prometheus-exporter:1.4.1
+    command:
+      - -nginx.scrape-uri=http://lb:9145/stub_status
+    networks:
+      site: {}
+      backbone:
+        aliases:
+          - ${SITE:?Set SITE to east or west}-nginx-exporter
+    depends_on:
+      lb:
+        condition: service_healthy
+
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.67.0
+    environment:
+      REDIS_ADDR: redis://redis:6379
+    networks:
+      site: {}
+      backbone:
+        aliases:
+          - ${SITE:?Set SITE to east or west}-redis-exporter
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.16.0
+    environment:
+      DATA_SOURCE_NAME: postgresql://directory:directory@postgres-primary:5432/directory?sslmode=disable
+    networks:
+      site: {}
+      backbone:
+        aliases:
+          - ${SITE:?Set SITE to east or west}-postgres-exporter
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+
+  postgres-replica-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.16.0
+    environment:
+      DATA_SOURCE_NAME: postgresql://directory:directory@postgres-replica:5432/directory?sslmode=disable
+    networks:
+      site: {}
+      backbone:
+        aliases:
+          - ${SITE:?Set SITE to east or west}-postgres-replica-exporter
+    depends_on:
+      postgres-replica:
+        condition: service_healthy
 
 networks:
   site:

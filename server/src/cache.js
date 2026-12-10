@@ -1,4 +1,5 @@
 import { createClient } from 'redis'
+import { log } from './log.js'
 
 const ttlSeconds = 60
 
@@ -24,7 +25,7 @@ async function run(client, fn) {
   try {
     return await fn(bounded(client))
   } catch (err) {
-    console.error(`redis command failed (${err.message})`)
+    log('error', 'redis command failed', { error: err.message })
     return null
   }
 }
@@ -46,14 +47,14 @@ export async function openCache(url) {
     const now = Date.now()
     if (now - lastLog < 5000) return
     lastLog = now
-    console.error(`redis error: ${err.message}`)
+    log('error', 'redis error', { error: err.message })
   })
   client.on('ready', () => {
-    console.log('connected to redis')
+    log('info', 'connected to redis', { site: process.env.SITE, serverId: process.env.SERVER_NAME })
   })
 
   const connecting = client.connect().catch((err) => {
-    console.error(`redis stopped reconnecting (${err.message}); profile reads will use the database`)
+    log('error', 'redis stopped reconnecting', { error: err.message })
   })
   await Promise.race([
     connecting,

@@ -6,7 +6,7 @@ The chapter starts with one server and adds a component at a time until the syst
 
 Everything runs on your machine with [Docker Desktop](https://www.docker.com/products/docker-desktop/) and Docker Compose. There is no paid hosting. DNS, a load balancer, a database, a cache, a CDN, a queue, and metrics all have a local stand-in that behaves like the component in the book.
 
-Current step: **10 — Message queue**. Steps 11–12 are still plans.
+Current step: **11 — Logging, metrics, and automation**. Step 12 is still a plan.
 
 ## How we will work
 
@@ -18,7 +18,7 @@ Current step: **10 — Message queue**. Steps 11–12 are still plans.
 
 ## Run
 
-Current step: **10 — Message queue**. Docker Desktop has to be running. Instructions for this step are in [README.md](README.md).
+Current step: **11 — Logging, metrics, and automation**. Docker Desktop has to be running. Instructions for this step are in [README.md](README.md).
 
 ```powershell
 .\scripts\up.ps1
@@ -32,8 +32,10 @@ Current step: **10 — Message queue**. Docker Desktop has to be running. Instru
 - Origin: http://localhost:8082
 - Logo: http://localhost:8081/images/logo.png?v=1
 - Queue: http://localhost:15672
+- Grafana: http://localhost:3000
+- Prometheus: http://localhost:9090
 
-`.\scripts\up.ps1` builds the image tag `directory-web:step10` and starts the east project, the west project, and the router project. Each site has `lb`, `web1`, `web2`, `sync`, `redis`, `postgres-primary`, and `postgres-replica`. The router publishes `8080`. East and West in the page, or `X-Region: east|west`, pick a site (`X-Site`, `X-Region-Requested`). Stopping the west project makes a West request come back from East (`X-Region-Failover: 1`). A user write is copied to the other site about two seconds later. `edge` publishes `8081`. `origin` publishes `8082`. RabbitMQ publishes `15672` (user `directory`, password `directory`). One `worker` consumes `photo-jobs`. A profile photo upload publishes a resize job, stores the original on the origin, and returns while that job is still queued. Sign-in is a `sid-east` or `sid-west` cookie and a Redis session on that site. `.\scripts\down.ps1` stops all three projects and leaves the database volumes. `.\scripts\down.ps1 -Volumes` drops those volumes too.
+`.\scripts\up.ps1` builds the image tag `directory-web:step11` and starts the east project, the west project, and the router project. Each site has `lb`, `web1`, `web2`, `sync`, `redis`, `postgres-primary`, `postgres-replica`, and exporters for nginx, Redis, and both Postgres servers. The router publishes `8080`. East and West in the page, or `X-Region: east|west`, pick a site (`X-Site`, `X-Region-Requested`). Stopping the west project makes a West request come back from East (`X-Region-Failover: 1`). A user write is copied to the other site about two seconds later. `edge` publishes `8081`. `origin` publishes `8082`. RabbitMQ publishes `15672` (user `directory`, password `directory`). One `worker` consumes `photo-jobs`. The API and the worker write JSON logs. Grafana publishes `3000` and Prometheus publishes `9090`. Loki collects container logs. A profile photo upload publishes a resize job, stores the original on the origin, and returns while that job is still queued. Sign-in is a `sid-east` or `sid-west` cookie and a Redis session on that site. `.\scripts\down.ps1` stops all three projects and leaves the database volumes. `.\scripts\down.ps1 -Volumes` drops those volumes too.
 
 Stop the router project with Ctrl+C only if you started it in the foreground. The script starts it detached. `.\scripts\down.ps1` is the full stop.
 
@@ -367,6 +369,6 @@ Confirmed for this chapter:
 
 ## Next action
 
-Step 10 is the system you can run. Step 11 (logs and metrics) waits until you ask for it.
+Step 11 is the system you can run. Step 12 (sharding) waits until you ask for it.
 
-Suggested commit for this step: `Process profile photos asynchronously with RabbitMQ`
+Suggested commit for this step: `Add centralized logs, metrics dashboards, and a CI smoke test`

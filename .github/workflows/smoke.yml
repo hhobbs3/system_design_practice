@@ -1,0 +1,34 @@
+name: smoke
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the web image
+        run: docker build --target web -t directory-web:step11 .
+
+      - name: Start the API
+        run: docker compose -f ci/docker-compose.yml up -d --wait
+
+      - name: GET /api/users/12
+        run: |
+          set -euo pipefail
+          curl -fsS -D headers.txt -o body.json http://127.0.0.1:8080/api/users/12
+          grep -q 'X-Server-Id: web1' headers.txt
+          python3 - <<'PY'
+          import json
+          user = json.load(open("body.json"))
+          assert user["id"] == 12, user
+          assert user["firstName"] == "John", user
+          assert user["lastName"] == "Smith", user
+          PY
+
+      - name: Logs
+        if: failure()
+        run: docker compose -f ci/docker-compose.yml logs

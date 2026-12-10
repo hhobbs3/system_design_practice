@@ -64,6 +64,8 @@ services:
     environment:
       RABBITMQ_DEFAULT_USER: directory
       RABBITMQ_DEFAULT_PASS: directory
+    volumes:
+      - ./rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
     networks:
       backbone:
         aliases:
@@ -75,10 +77,10 @@ services:
       retries: 20
       start_period: 20s
 
-  # Same image as the sites. scripts/up.ps1 builds directory-web:step10 first.
+  # Same image as the sites. scripts/up.ps1 builds directory-web:step11 first.
   # Scale this service to add consumers. Each job is delivered to one of them.
   worker:
-    image: directory-web:step10
+    image: directory-web:step11
     command: ["node", "src/worker.js"]
     networks: [backbone]
     environment:
@@ -93,6 +95,66 @@ services:
       origin:
         condition: service_healthy
     restart: unless-stopped
+
+  router-exporter:
+    image: nginx/nginx-prometheus-exporter:1.4.1
+    command:
+      - -nginx.scrape-uri=http://router:9145/stub_status
+    networks: [backbone]
+    depends_on:
+      router:
+        condition: service_healthy
+
+  loki:
+    image: grafana/loki:3.3.2
+    command: ["-config.file=/etc/loki/loki.yml"]
+    networks: [backbone]
+    volumes:
+      - ./observability/loki.yml:/etc/loki/loki.yml:ro
+
+  promtail:
+    image: grafana/promtail:3.3.2
+    command: ["-config.file=/etc/promtail/promtail.yml"]
+    networks: [backbone]
+    volumes:
+      - ./observability/promtail.yml:/etc/promtail/promtail.yml:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    depends_on:
+      - loki
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    ports:
+      - "9090:9090"
+    networks: [backbone]
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.enable-lifecycle
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    ports:
+      - "3000:3000"
+    networks: [backbone]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "false"
+      GF_SECURITY_ADMIN_USER: directory
+      GF_SECURITY_ADMIN_PASSWORD: directory
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/directory.json
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/etc/grafana/dashboards:ro
+    depends_on:
+      - prometheus
+      - loki
 
 networks:
   backbone:

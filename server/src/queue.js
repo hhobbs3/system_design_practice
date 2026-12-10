@@ -1,4 +1,5 @@
 import amqp from 'amqplib'
+import { log } from './log.js'
 import { photoQueue } from './photos.js'
 
 // The upload request publishes one message and returns. Consumers are other
@@ -25,7 +26,7 @@ async function connect() {
     throw new QueueUnavailable(err.message)
   }
   connection.on('error', (err) => {
-    console.error(`rabbitmq connection error (${err.message})`)
+    log('error', 'rabbitmq connection error', { error: err.message })
   })
   connection.on('close', () => {
     channel = null
@@ -35,14 +36,14 @@ async function connect() {
     const next = await connection.createConfirmChannel()
     await next.assertQueue(photoQueue, { durable: true })
     next.on('error', (err) => {
-      console.error(`rabbitmq channel error (${err.message})`)
+      log('error', 'rabbitmq channel error', { error: err.message })
       channel = null
     })
     next.on('close', () => {
       channel = null
     })
     channel = next
-    console.log(`connected to rabbitmq queue ${photoQueue}`)
+    log('info', 'connected to rabbitmq', { queue: photoQueue })
     return next
   } catch (err) {
     connection.close().catch(() => {})

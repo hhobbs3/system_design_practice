@@ -1,6 +1,7 @@
 import os from 'node:os'
 import amqp from 'amqplib'
 import sharp from 'sharp'
+import { log } from './log.js'
 import { getOrigin, OriginObjectMissing, putOrigin } from './origin.js'
 import { photoQueue } from './photos.js'
 
@@ -11,11 +12,11 @@ const delayMs = Number(process.env.WORKER_DELAY_MS ?? 2000)
 const pathPattern = /^\/images\/photos\/\d+\/(?:original\.(?:jpg|png|webp)|resized\.jpg)$/
 
 if (!url || !token) {
-  console.error('RABBITMQ_URL and REPLICATE_TOKEN are required')
+  log('error', 'missing configuration', { error: 'RABBITMQ_URL and REPLICATE_TOKEN are required' })
   process.exit(1)
 }
 if (!Number.isFinite(delayMs) || delayMs < 0) {
-  console.error('WORKER_DELAY_MS must be a number of milliseconds')
+  log('error', 'missing configuration', { error: 'WORKER_DELAY_MS must be a number of milliseconds' })
   process.exit(1)
 }
 
@@ -98,9 +99,15 @@ async function resize(original) {
 }
 
 async function handle(channel, msg) {
+  const started = Date.now()
   const job = parseJob(msg.content.toString())
   if (!job) {
-    console.error(`worker ${hostname} dropped a photo job it could not read`)
+    log('error', 'dropped photo job', {
+      serverId: hostname,
+      status: 'dropped',
+      latencyMs: Date.now() - started,
+      error: 'unreadable job',
+    })
     channel.ack(msg)
     return
   }
@@ -113,16 +120,37 @@ async function handle(channel, msg) {
     await putOrigin(job.resizedPath, resized, 'image/jpeg')
     await notifyReady(job)
     channel.ack(msg)
-    console.log(`worker ${hostname} resized user ${job.userId} for ${job.site}`)
+    log('info', 'resized photo', {
+      serverId: hostname,
+      site: job.site,
+      userId: job.userId,
+      status: 'ok',
+      latencyMs: Date.now() - started,
+    })
   } catch (err) {
     if (stopped) return
+    const latencyMs = Date.now() - started
     if (err.permanent || err instanceof OriginObjectMissing) {
       channel.ack(msg)
-      console.error(`dropped photo job for user ${job.userId} (${err.message})`)
+      log('error', 'dropped photo job', {
+        serverId: hostname,
+        site: job.site,
+        userId: job.userId,
+        status: 'dropped',
+        latencyMs,
+        error: err.message,
+      })
       return
     }
     channel.nack(msg, false, true)
-    console.error(`photo job for user ${job.userId} will retry (${err.message})`)
+    log('error', 'photo job will retry', {
+      serverId: hostname,
+      site: job.site,
+      userId: job.userId,
+      status: 'retry',
+      latencyMs,
+      error: err.message,
+    })
   }
 }
 
@@ -130,11 +158,11 @@ async function listen(current) {
   const channel = await current.createChannel()
   await channel.assertQueue(photoQueue, { durable: true })
   await channel.prefetch(1)
-  console.log(`photo worker ${hostname} consuming ${photoQueue}`)
+  log('info', 'consuming photo jobs', { serverId: hostname, queue: photoQueue })
   channel.consume(photoQueue, (msg) => {
     if (!msg) return
     handle(channel, msg).catch((err) => {
-      console.error(`photo job failed (${err.message})`)
+      log('error', 'photo job failed', { serverId: hostname, error: err.message })
     })
   })
 }
@@ -148,16 +176,16 @@ async function run() {
         return
       }
       connection = created
-      console.log(`worker ${hostname} connected to rabbitmq`)
+      log('info', 'connected to rabbitmq', { serverId: hostname })
       created.on('error', (err) => {
-        console.error(`rabbitmq connection error (${err.message})`)
+        log('error', 'rabbitmq connection error', { serverId: hostname, error: err.message })
       })
       await new Promise((resolve, reject) => {
         created.on('close', resolve)
         listen(created).catch(reject)
       })
     } catch (err) {
-      if (!stopped) console.error(`rabbitmq not ready (${err.message})`)
+      if (!stopped) log('error', 'rabbitmq not ready', { serverId: hostname, error: err.message })
       const current = connection
       connection = null
       if (current) await current.close().catch(() => {})
@@ -183,6 +211,6 @@ process.on('SIGTERM', shutdown)
 process.on('SIGINT', shutdown)
 
 run().catch((err) => {
-  console.error(`worker stopped (${err.message})`)
+  log('error', 'worker stopped', { serverId: hostname, error: err.message })
   process.exit(1)
 })
