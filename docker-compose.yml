@@ -1,134 +1,24 @@
+# The public tier in front of the east and west projects.
+# Start those first. scripts/up.ps1 does that, then this file.
+name: directory
+
 services:
-  lb:
+  # GeoDNS stand-in. Port 8080. X-Region or the region cookie picks a site.
+  # A site that refuses the connection is skipped for the other site.
+  router:
     image: nginx:1.27-alpine
     ports:
       - "8080:80"
     volumes:
-      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
-    depends_on:
-      web1:
-        condition: service_healthy
-      web2:
-        condition: service_healthy
-
-  # Same image, same databases, no host port. The cap is still per server.
-  # SESSION_STORE=redis keeps the sign-in in Redis, so another web container
-  # can read it without copying anything. The in-memory drill is
-  # docker-compose.sticky.yml. The image build's last stage is the web server.
-  # origin is an earlier stage.
-  web1: &web
-    image: directory-web
-    build:
-      context: .
-      target: web
-    hostname: web1
-    environment:
-      DATABASE_WRITE_URL: postgres://directory:directory@postgres-primary:5432/directory
-      DATABASE_READ_URL: postgres://directory:directory@postgres-replica:5432/directory
-      REDIS_URL: redis://redis:6379
-      SESSION_STORE: redis
-      SERVER_NAME: web1
-    deploy:
-      resources:
-        limits:
-          cpus: "0.50"
-          memory: 128M
+      - ./router/nginx.conf:/etc/nginx/nginx.conf:ro
+    networks: [backbone]
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
-      interval: 2s
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/health"]
+      interval: 5s
       timeout: 3s
-      retries: 15
-      start_period: 5s
-    depends_on:
-      postgres-primary:
-        condition: service_healthy
-      postgres-replica:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
+      retries: 10
+      start_period: 3s
 
-  web2:
-    <<: *web
-    hostname: web2
-    environment:
-      DATABASE_WRITE_URL: postgres://directory:directory@postgres-primary:5432/directory
-      DATABASE_READ_URL: postgres://directory:directory@postgres-replica:5432/directory
-      REDIS_URL: redis://redis:6379
-      SESSION_STORE: redis
-      SERVER_NAME: web2
-
-  # Profile cache. allkeys-lru drops the least recently used key once the
-  # 32mb maxmemory is full. PostgreSQL still holds every user row.
-  redis:
-    image: redis:7.4-alpine
-    command:
-      - redis-server
-      - --maxmemory
-      - 32mb
-      - --maxmemory-policy
-      - allkeys-lru
-      - --save
-      - ""
-      - --appendonly
-      - "no"
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 2s
-      timeout: 3s
-      retries: 20
-
-  # TCP health check: the init server listens on a socket only, so this stays
-  # unhealthy until the real primary is up and the seed has been applied.
-  postgres-primary:
-    image: postgres:16-alpine
-    command:
-      - postgres
-      - -c
-      - wal_level=replica
-      - -c
-      - max_wal_senders=10
-      - -c
-      - max_replication_slots=10
-      - -c
-      - hot_standby=on
-    environment:
-      POSTGRES_USER: directory
-      POSTGRES_PASSWORD: directory
-      POSTGRES_DB: directory
-      REPLICATOR_PASSWORD: replicator
-    volumes:
-      - postgres_primary_data:/var/lib/postgresql/data
-      - ./db/primary-init.sh:/docker-entrypoint-initdb.d/00-replication.sh:ro
-      - ./db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
-      - ./db/seed.sql:/docker-entrypoint-initdb.d/02-seed.sql:ro
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U directory -d directory"]
-      interval: 2s
-      timeout: 5s
-      retries: 30
-
-  postgres-replica:
-    image: postgres:16-alpine
-    entrypoint: ["/bin/sh", "/replica-entrypoint.sh"]
-    environment:
-      PRIMARY_HOST: postgres-primary
-      DIRECTORY_PASSWORD: directory
-      REPLICATOR_PASSWORD: replicator
-      PGDATA: /var/lib/postgresql/data
-    volumes:
-      - postgres_replica_data:/var/lib/postgresql/data
-      - ./db/replica-entrypoint.sh:/replica-entrypoint.sh:ro
-    depends_on:
-      postgres-primary:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U directory -d directory"]
-      interval: 2s
-      timeout: 5s
-      retries: 40
-      start_period: 5s
-
-  # Static files. The browser can open this directly when the edge is stopped.
   origin:
     image: directory-origin
     build:
@@ -143,9 +33,6 @@ services:
       retries: 10
       start_period: 2s
 
-  # CDN edge. Caches origin responses for the origin's Cache-Control TTL.
-  # The health check uses the logo with no version query, so it does not warm
-  # logo.png?v=1, which is the URL the page requests.
   edge:
     image: nginx:1.27-alpine
     ports:
@@ -162,6 +49,7 @@ services:
       retries: 10
       start_period: 2s
 
-volumes:
-  postgres_primary_data:
-  postgres_replica_data:
+networks:
+  backbone:
+    name: directory_backbone
+    external: true

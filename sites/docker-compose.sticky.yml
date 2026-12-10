@@ -1,0 +1,17 @@
+# In-memory sessions and a sticky load balancer, for one site. The running
+# design is sites/docker-compose.yml: sessions in that site's Redis.
+#
+#   $env:SITE = 'east'; $env:PEER = 'west'
+#   docker compose -p east -f sites/docker-compose.yml -f sites/docker-compose.sticky.yml up --build -d
+services:
+  lb:
+    volumes: !override
+      - ../nginx/nginx.sticky.conf:/etc/nginx/nginx.conf:ro
+
+  web1:
+    environment:
+      SESSION_STORE: memory
+
+  web2:
+    environment:
+      SESSION_STORE: memory

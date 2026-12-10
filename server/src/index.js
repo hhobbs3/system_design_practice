@@ -3,6 +3,7 @@ import path from 'node:path'
 import os from 'node:os'
 import express from 'express'
 import {
+  applyRemote,
   createUser,
   deleteUser,
   getUserById,
@@ -28,12 +29,14 @@ import {
 import { parseUserBody } from './userInput.js'
 
 const port = Number(process.env.PORT || 8080)
+const site = process.env.SITE
 const staticDir = process.env.STATIC_DIR || path.join(import.meta.dirname, '../public')
 const writeUrl = process.env.DATABASE_WRITE_URL
 const readUrl = process.env.DATABASE_READ_URL
 const redisUrl = process.env.REDIS_URL
 const sessionStoreName = process.env.SESSION_STORE || 'redis'
 const serverName = process.env.SERVER_NAME || os.hostname()
+const replicateToken = process.env.REPLICATE_TOKEN
 
 function readFirst(paths) {
   for (const file of paths) {
@@ -85,13 +88,58 @@ function userId(req, res) {
   return Number(req.params.id)
 }
 
+function parseReplicate(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { error: 'Request body must be JSON' }
+  }
+  if (body.op !== 'upsert' && body.op !== 'delete') return { error: 'Unknown replication op' }
+  if (typeof body.userId !== 'number' || !Number.isSafeInteger(body.userId) || body.userId < 1) {
+    return { error: 'User id must be a number' }
+  }
+  if (typeof body.updatedAt !== 'string' || Number.isNaN(Date.parse(body.updatedAt))) {
+    return { error: 'updatedAt must be a timestamp' }
+  }
+  if (body.originSite !== 'east' && body.originSite !== 'west') {
+    return { error: 'originSite must be east or west' }
+  }
+  if (body.originSite === site) return { error: 'A site does not replicate to itself' }
+  if (body.op === 'delete') {
+    return {
+      value: {
+        op: 'delete',
+        userId: body.userId,
+        updatedAt: body.updatedAt,
+        originSite: body.originSite,
+      },
+    }
+  }
+  const parsed = parseUserBody(body.payload)
+  if (parsed.error) return parsed
+  if (!body.payload || body.payload.id !== body.userId) {
+    return { error: 'payload id must match userId' }
+  }
+  return {
+    value: {
+      op: 'upsert',
+      userId: body.userId,
+      updatedAt: body.updatedAt,
+      originSite: body.originSite,
+      user: parsed.value,
+    },
+  }
+}
+
 function markRole(res, role, fallback) {
   res.set('X-Db-Role', role)
   if (fallback) res.set('X-Db-Fallback', 'replica')
 }
 
-if (!writeUrl || !readUrl || !redisUrl) {
-  console.error('DATABASE_WRITE_URL, DATABASE_READ_URL, and REDIS_URL are required')
+if (!writeUrl || !readUrl || !redisUrl || !replicateToken) {
+  console.error('DATABASE_WRITE_URL, DATABASE_READ_URL, REDIS_URL, and REPLICATE_TOKEN are required')
+  process.exit(1)
+}
+if (site !== 'east' && site !== 'west') {
+  console.error('SITE must be east or west')
   process.exit(1)
 }
 if (sessionStoreName !== 'redis' && sessionStoreName !== 'memory') {
@@ -108,7 +156,7 @@ try {
   console.error(`replica not ready at startup (${err.message}); reads will use the primary until it is`)
 }
 const cache = await openCache(redisUrl)
-const sessions = openSessions({ store: sessionStoreName, serverName, redis: cache })
+const sessions = openSessions({ store: sessionStoreName, serverName, site, redis: cache })
 
 const app = express()
 app.set('json spaces', 2)
@@ -116,6 +164,7 @@ app.set('json spaces', 2)
 // The load balancer spreads requests. This header names the server that handled the one in hand.
 app.use((_req, res, next) => {
   res.set('X-Server-Id', serverName)
+  res.set('X-Site', site)
   next()
 })
 
@@ -128,6 +177,7 @@ app.use('/api', (_req, res, next) => {
 app.get('/health', (_req, res) => {
   res.json({
     server: serverName,
+    site,
     memory: {
       rssBytes: process.memoryUsage().rss,
       limitBytes: readMemoryLimitBytes(),
@@ -144,11 +194,11 @@ app.use('/api/session', (_req, res, next) => {
 })
 
 app.get('/api/session', async (req, res, next) => {
-  const cookie = readSessionCookie(req)
+  const cookie = readSessionCookie(req, sessions)
   try {
     const record = cookie.id ? await readSession(sessions, cookie.id) : null
     if (!record) {
-      if (cookie.present) res.set('Set-Cookie', clearSessionCookie())
+      if (cookie.present) res.set('Set-Cookie', clearSessionCookie(sessions))
       res.set('X-Session', 'MISS')
       res.json({ signedIn: false, store: sessions.store })
       return
@@ -179,11 +229,11 @@ app.post('/api/session', express.json({ limit: '32kb' }), async (req, res, next)
       res.status(404).json({ error: 'User not found' })
       return
     }
-    const previous = readSessionCookie(req)
+    const previous = readSessionCookie(req, sessions)
     if (previous.id) await deleteSession(sessions, previous.id)
     const created = await createSession(sessions, parsed.value)
     console.log(`session for user ${created.userId} created on ${created.createdBy} (${sessions.store})`)
-    res.set('Set-Cookie', sessionCookie(created.id))
+    res.set('Set-Cookie', sessionCookie(sessions, created.id))
     res.set('X-Session', 'HIT')
     res.set('X-Session-Created-By', created.createdBy)
     res.status(201).json({
@@ -199,10 +249,10 @@ app.post('/api/session', express.json({ limit: '32kb' }), async (req, res, next)
 })
 
 app.delete('/api/session', async (req, res, next) => {
-  const cookie = readSessionCookie(req)
+  const cookie = readSessionCookie(req, sessions)
   try {
     if (cookie.id) await deleteSession(sessions, cookie.id)
-    res.set('Set-Cookie', clearSessionCookie())
+    res.set('Set-Cookie', clearSessionCookie(sessions))
     res.status(204).end()
   } catch (err) {
     next(err)
@@ -211,6 +261,36 @@ app.delete('/api/session', async (req, res, next) => {
 
 app.all('/api/session', (_req, res) => {
   res.status(404).json({ error: 'Not found' })
+})
+
+// The other site's sync process calls this through that site's load balancer.
+// The public router does not forward /internal/. A successful apply is stored
+// in this site's Redis so a profile read does not wait on the replica.
+app.post('/internal/replicate', express.json({ limit: '32kb' }), async (req, res, next) => {
+  if (req.get('X-Replicate-Token') !== replicateToken) {
+    res.status(401).json({ error: 'Replication token was rejected' })
+    return
+  }
+  const parsed = parseReplicate(req.body)
+  if (parsed.error) {
+    res.status(400).json({ error: parsed.error })
+    return
+  }
+  try {
+    const result = await applyRemote(primary, parsed.value)
+    if (result.applied && result.user) {
+      await setCachedUser(cache, result.user.id, result.user)
+      console.log(`applied ${parsed.value.op} user ${parsed.value.userId} from ${parsed.value.originSite}`)
+    } else if (result.applied) {
+      await invalidateUser(cache, parsed.value.userId)
+      console.log(`applied delete user ${parsed.value.userId} from ${parsed.value.originSite}`)
+    } else {
+      console.log(`skipped ${parsed.value.op} user ${parsed.value.userId} from ${parsed.value.originSite}`)
+    }
+    res.status(204).end()
+  } catch (err) {
+    next(err)
+  }
 })
 
 app.get('/api/users', async (_req, res, next) => {
@@ -230,8 +310,8 @@ app.post('/api/users', express.json({ limit: '32kb' }), async (req, res, next) =
     return
   }
   try {
-    const user = await createUser(primary, parsed.value)
-    console.log(`insert user ${user.id} on primary`)
+    const user = await createUser(primary, parsed.value, site)
+    console.log(`insert user ${user.id} on ${site} primary`)
     markRole(res, 'primary', false)
     res.status(201).json(user)
   } catch (err) {
@@ -276,14 +356,14 @@ app.put('/api/users/:id', express.json({ limit: '32kb' }), async (req, res, next
     return
   }
   try {
-    const user = await updateUser(primary, id, parsed.value)
+    const user = await updateUser(primary, id, parsed.value, site)
     await invalidateUser(cache, id)
     if (!user) {
       markRole(res, 'primary', false)
       res.status(404).json({ error: 'User not found' })
       return
     }
-    console.log(`update user ${user.id} on primary`)
+    console.log(`update user ${user.id} on ${site} primary`)
     markRole(res, 'primary', false)
     res.json(user)
   } catch (err) {
@@ -295,14 +375,14 @@ app.delete('/api/users/:id', async (req, res, next) => {
   const id = userId(req, res)
   if (id == null) return
   try {
-    const deleted = await deleteUser(primary, id)
+    const deleted = await deleteUser(primary, id, site)
     await invalidateUser(cache, id)
     if (!deleted) {
       markRole(res, 'primary', false)
       res.status(404).json({ error: 'User not found' })
       return
     }
-    console.log(`delete user ${id} on primary`)
+    console.log(`delete user ${id} on ${site} primary`)
     markRole(res, 'primary', false)
     res.status(204).end()
   } catch (err) {
@@ -350,7 +430,7 @@ app.use((err, _req, res, _next) => {
 })
 
 const server = app.listen(port, '0.0.0.0', () => {
-  console.log(`web server listening on ${port}`)
+  console.log(`web server listening on ${port} (${site})`)
 })
 
 function shutdown() {

@@ -238,6 +238,25 @@ button {
 button.danger { color: #7f1d1d; }
 button:disabled { color: var(--muted); cursor: default; }
 
+button[aria-pressed="true"] {
+  border-color: var(--ink);
+  color: var(--ink);
+}
+
+.region {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+}
+
+.region span {
+  color: var(--muted);
+  font-size: 0.72rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  margin-right: 0.25rem;
+}
 button:focus-visible,
 .form input:focus-visible,
 .form textarea:focus-visible {

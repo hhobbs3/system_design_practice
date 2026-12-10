@@ -6,7 +6,7 @@ The chapter starts with one server and adds a component at a time until the syst
 
 Everything runs on your machine with [Docker Desktop](https://www.docker.com/products/docker-desktop/) and Docker Compose. There is no paid hosting. DNS, a load balancer, a database, a cache, a CDN, a queue, and metrics all have a local stand-in that behaves like the component in the book.
 
-Current step: **8 — Stateless web**. Steps 9–12 are still plans.
+Current step: **9 — Data centers**. Steps 10–12 are still plans.
 
 ## How we will work
 
@@ -14,14 +14,14 @@ Current step: **8 — Stateless web**. Steps 9–12 are still plans.
 2. We implement one step at a time. The working tree always matches the latest completed step.
 3. You commit each step yourself, with the suggested message (or your own).
 4. Earlier designs stay available by checking out that commit.
-5. `docker compose up --build` is the way to run the system at every step.
+5. From step 9 the running system is three Compose projects. `.\scripts\up.ps1` starts the east project, the west project, and the router project. The README has the command for the current step.
 
 ## Run
 
-Current step: **8 — Stateless web**. Docker Desktop has to be running. Instructions for this step are in [README.md](README.md).
+Current step: **9 — Data centers**. Docker Desktop has to be running. Instructions for this step are in [README.md](README.md).
 
 ```powershell
-docker compose up --build
+.\scripts\up.ps1
 ```
 
 - Site: http://localhost:8080
@@ -32,9 +32,9 @@ docker compose up --build
 - Origin: http://localhost:8082
 - Logo: http://localhost:8081/images/logo.png?v=1
 
-`docker compose ps` shows `lb`, `edge`, `origin`, `web1`, `web2`, `redis`, `postgres-primary`, and `postgres-replica`. `lb` publishes `8080` and does not pin a browser to one web server. Sign-in sets a `sid` cookie and stores the session in Redis for one hour (`X-Session: HIT` or `MISS`, `X-Session-Created-By` for the server that handled sign-in). `X-Server-Id` can change while that session stays. `docker-compose.sticky.yml` is the in-memory drill: `ip_hash` plus `SESSION_STORE=memory`. Stop the server named by `X-Server-Id` and that sign-in is gone. Adding another web server needs no session copy, because the key is already in Redis. `edge` publishes `8081` and caches origin files for 30 seconds (`X-Cache-Status: HIT` or `MISS`). `origin` publishes `8082`. `logo.png?v=2` is a different object from `v=1`. Stopping `edge` leaves the page loading JS, CSS, and images from `origin`. The HTML stays on the web tier. `GET /api/users/:id` checks Redis first (`X-Cache: HIT` or `MISS`, 60 second TTL). A miss reads the replica and stores the row. A hit does not query a database. Update and delete remove that key. If Redis is stopped, the profile still comes from the database, and sign-in returns 503 because the session has no other copy. Writes go to the primary. The user list, and a profile miss, use the replica (`X-Db-Role: replica`) and fall back to the primary if the replica is stopped (`X-Db-Fallback: replica`). `scripts/promote-replica.ps1` stops the primary and promotes the replica. `web1` and `web2` share one image and publish no host port. Every response includes `X-Server-Id`. Each web container is still limited to `0.50` CPU and `128M`. Redis and both Postgres services publish no host port. Redis keeps at most 32mb and evicts with `allkeys-lru`. `docker compose down` leaves both database volumes and drops the Redis cache, the sessions, and the edge cache with those containers. The origin files stay in the origin image. `docker compose down -v` drops the database volumes too, and the next start runs the schema and seed again, including user 12 (John Smith).
+`.\scripts\up.ps1` builds the image tag `directory-web:step9` and starts the east project, the west project, and the router project. Each site has `lb`, `web1`, `web2`, `sync`, `redis`, `postgres-primary`, and `postgres-replica`. The router publishes `8080`. East and West in the page, or `X-Region: east|west`, pick a site (`X-Site`, `X-Region-Requested`). Stopping the west project makes a West request come back from East (`X-Region-Failover: 1`). A user write is copied to the other site about two seconds later. `edge` publishes `8081`. `origin` publishes `8082`. Sign-in is a `sid-east` or `sid-west` cookie and a Redis session on that site. `.\scripts\down.ps1` stops all three projects and leaves the database volumes. `.\scripts\down.ps1 -Volumes` drops those volumes too.
 
-Stop with Ctrl+C.
+Stop the router project with Ctrl+C only if you started it in the foreground. The script starts it detached. `.\scripts\down.ps1` is the full stop.
 
 The API is mounted at `/api` so the React profile page can use `/users/:id`.
 
@@ -366,6 +366,6 @@ Confirmed for this chapter:
 
 ## Next action
 
-Step 8 is the system you can run. Step 9 (data centers) waits until you ask for it.
+Step 9 is the system you can run. Step 10 (message queue) waits until you ask for it.
 
-Suggested commit for this step: `Move sessions to Redis so any web server can handle a user`
+Suggested commit for this step: `Add east and west sites with a geo router and async data sync`

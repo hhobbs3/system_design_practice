@@ -1,17 +1,17 @@
 import { randomBytes } from 'node:crypto'
 
 const ttlSeconds = 60 * 60
-const cookieName = 'sid'
 
 // A stateful web server keeps the session map in its own process. The load
 // balancer then has to keep sending that browser to the same machine. That
-// is ip_hash in nginx/nginx.sticky.conf, selected by docker-compose.sticky.yml.
+// is ip_hash in nginx/nginx.sticky.conf, selected by sites/docker-compose.sticky.yml.
 // Stop the process and the map goes with it, so the sign-in is gone.
 //
 // The running configuration stores the same record in Redis at session:<id>
-// for one hour. web1 and web2 share REDIS_URL, so the next request can land
-// on either server. A further web server is another process with that URL.
-// There is no session data to copy onto it.
+// for one hour. web1 and web2 in one site share REDIS_URL, so the next request
+// can land on either server. The other site has its own Redis. The cookie
+// name is sid-east or sid-west, so a sign-in on one site is not sent to the
+// other, and it is not cleared when that other site has never seen it.
 //
 // The profile cache is a copy of a PostgreSQL row. A session is the record
 // of who is signed in, and this store is the only copy. A stopped Redis
@@ -24,18 +24,23 @@ export class SessionStoreUnavailable extends Error {
   }
 }
 
-export function openSessions({ store, serverName, redis }) {
+export function openSessions({ store, serverName, site, redis }) {
   if (store !== 'redis' && store !== 'memory') {
     throw new Error('SESSION_STORE must be redis or memory')
   }
+  if (site !== 'east' && site !== 'west') {
+    throw new Error('SITE must be east or west')
+  }
   console.log(
     store === 'memory'
-      ? `sessions are in memory on ${serverName}`
-      : 'sessions are in redis',
+      ? `sessions are in memory on ${serverName} (${site})`
+      : `sessions are in redis for ${site}`,
   )
   return {
     store,
     serverName,
+    site,
+    cookieName: `sid-${site}`,
     redis,
     memory: new Map(),
   }
@@ -52,14 +57,14 @@ export function parseSessionBody(body) {
   return { value: userId }
 }
 
-export function readSessionCookie(req) {
+export function readSessionCookie(req, sessions) {
   const header = req.get('cookie')
   if (!header) return { present: false, id: null }
   for (const part of header.split(';')) {
     const eq = part.indexOf('=')
     if (eq === -1) continue
     const key = part.slice(0, eq).trim()
-    if (key !== cookieName) continue
+    if (key !== sessions.cookieName) continue
     let value = part.slice(eq + 1).trim()
     try {
       value = decodeURIComponent(value)
@@ -72,12 +77,12 @@ export function readSessionCookie(req) {
   return { present: false, id: null }
 }
 
-export function sessionCookie(id) {
-  return `${cookieName}=${id}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${ttlSeconds}`
+export function sessionCookie(sessions, id) {
+  return `${sessions.cookieName}=${id}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${ttlSeconds}`
 }
 
-export function clearSessionCookie() {
-  return `${cookieName}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`
+export function clearSessionCookie(sessions) {
+  return `${sessions.cookieName}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`
 }
 
 export async function createSession(sessions, userId) {

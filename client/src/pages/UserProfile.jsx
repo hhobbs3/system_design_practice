@@ -110,6 +110,9 @@ export default function UserProfile() {
         <Link to="/">All users</Link>
       </p>
       <h2 className="name">{user.firstName} {user.lastName}</h2>
+      {(user.originSite === 'east' || user.originSite === 'west') && (
+        <p className="source">Written on {user.originSite}.</p>
+      )}
       {source && <p className="source">{source}</p>}
       {notice && <p className="status">{notice}</p>}
       {editing ? (

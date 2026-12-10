@@ -7,6 +7,8 @@ const userSelect = `
     u.id,
     u.first_name,
     u.last_name,
+    u.origin_site,
+    u.updated_at,
     a.street_address,
     a.city,
     a.state,
@@ -103,31 +105,33 @@ export async function getUserById(pool, id) {
   return toUser(rows[0], phones.get(id) ?? [])
 }
 
-export async function createUser(pool, input) {
+export async function createUser(pool, input, site) {
   const client = await pool.connect()
-  let id
   try {
     await client.query('BEGIN')
+    // The lock is local to this primary. The other site can hand out the same
+    // id at the same moment. The copy then keeps whichever updated_at is later.
     await client.query('SELECT pg_advisory_xact_lock($1)', [7421])
     const inserted = await client.query(`
       INSERT INTO users (id, first_name, last_name)
       SELECT COALESCE(MAX(id), 0) + 1, $1, $2 FROM users
       RETURNING id
     `, [input.firstName, input.lastName])
-    id = inserted.rows[0].id
+    const id = inserted.rows[0].id
     await insertAddress(client, id, input.address)
     await replacePhones(client, id, input.phoneNumbers)
+    const user = await stampAndEnqueue(client, id, site, 'upsert')
     await client.query('COMMIT')
+    return user
   } catch (err) {
     await rollback(client)
     throw err
   } finally {
     client.release()
   }
-  return getUserById(pool, id)
 }
 
-export async function updateUser(pool, id, input) {
+export async function updateUser(pool, id, input, site) {
   const client = await pool.connect()
   try {
     await client.query('BEGIN')
@@ -153,31 +157,154 @@ export async function updateUser(pool, id, input) {
     ])
     if (address.rowCount === 0) await insertAddress(client, id, input.address)
     await replacePhones(client, id, input.phoneNumbers)
+    const user = await stampAndEnqueue(client, id, site, 'upsert')
     await client.query('COMMIT')
+    return user
   } catch (err) {
     await rollback(client)
     throw err
   } finally {
     client.release()
   }
-  return getUserById(pool, id)
 }
 
-export async function deleteUser(pool, id) {
+export async function deleteUser(pool, id, site) {
   const client = await pool.connect()
   try {
     await client.query('BEGIN')
     await client.query('DELETE FROM phone_numbers WHERE user_id = $1', [id])
     await client.query('DELETE FROM addresses WHERE user_id = $1', [id])
     const deleted = await client.query('DELETE FROM users WHERE id = $1', [id])
+    if (deleted.rowCount === 0) {
+      await client.query('ROLLBACK')
+      return null
+    }
+    const updatedAt = await clock(client)
+    await writeTombstone(client, id, updatedAt, site)
+    await enqueue(client, 'delete', id, null, updatedAt)
     await client.query('COMMIT')
-    return deleted.rowCount > 0
+    return { id, updatedAt: updatedAt.toISOString(), originSite: site }
   } catch (err) {
     await rollback(client)
     throw err
   } finally {
     client.release()
   }
+}
+
+// The other site already committed this write. Apply it here without enqueueing
+// a copy back. A newer local row, or a newer delete, wins.
+export async function applyRemote(pool, event) {
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const incoming = new Date(event.updatedAt)
+    const tomb = await client.query(
+      'SELECT updated_at FROM user_deletes WHERE user_id = $1',
+      [event.userId],
+    )
+    const tombAt = tomb.rows[0] ? new Date(tomb.rows[0].updated_at) : null
+    const local = await client.query(
+      'SELECT updated_at FROM users WHERE id = $1',
+      [event.userId],
+    )
+    const localAt = local.rows[0] ? new Date(local.rows[0].updated_at) : null
+
+    if (event.op === 'delete') {
+      if ((localAt && localAt > incoming) || (tombAt && tombAt > incoming)) {
+        await client.query('COMMIT')
+        return { applied: false }
+      }
+      await client.query('DELETE FROM phone_numbers WHERE user_id = $1', [event.userId])
+      await client.query('DELETE FROM addresses WHERE user_id = $1', [event.userId])
+      await client.query('DELETE FROM users WHERE id = $1', [event.userId])
+      await writeTombstone(client, event.userId, incoming, event.originSite)
+      await client.query('COMMIT')
+      return { applied: true, user: null }
+    }
+
+    if ((tombAt && tombAt >= incoming) || (localAt && localAt > incoming)) {
+      await client.query('COMMIT')
+      return { applied: false }
+    }
+    const user = event.user
+    await client.query(`
+      INSERT INTO users (id, first_name, last_name, origin_site, updated_at)
+      VALUES ($1, $2, $3, $4, $5)
+      ON CONFLICT (id) DO UPDATE SET
+        first_name = EXCLUDED.first_name,
+        last_name = EXCLUDED.last_name,
+        origin_site = EXCLUDED.origin_site,
+        updated_at = EXCLUDED.updated_at
+    `, [event.userId, user.firstName, user.lastName, event.originSite, incoming])
+    await client.query('DELETE FROM phone_numbers WHERE user_id = $1', [event.userId])
+    await client.query('DELETE FROM addresses WHERE user_id = $1', [event.userId])
+    await insertAddress(client, event.userId, user.address)
+    await replacePhones(client, event.userId, user.phoneNumbers)
+    await client.query('DELETE FROM user_deletes WHERE user_id = $1', [event.userId])
+    await client.query('COMMIT')
+  } catch (err) {
+    await rollback(client)
+    throw err
+  } finally {
+    client.release()
+  }
+  const user = await getUserById(pool, event.userId)
+  return { applied: true, user }
+}
+
+export async function listPending(pool, delayMs) {
+  const { rows } = await pool.query(`
+    SELECT id, op, user_id, payload, updated_at
+    FROM outbox
+    WHERE sent_at IS NULL
+      AND created_at <= clock_timestamp() - make_interval(secs => $1)
+    ORDER BY id
+    LIMIT 20
+  `, [delayMs / 1000])
+  return rows
+}
+
+export async function markSent(pool, id) {
+  await pool.query(
+    'UPDATE outbox SET sent_at = clock_timestamp() WHERE id = $1 AND sent_at IS NULL',
+    [id],
+  )
+}
+
+async function stampAndEnqueue(client, id, site, op) {
+  const updatedAt = await clock(client)
+  await client.query(
+    'UPDATE users SET origin_site = $1, updated_at = $2 WHERE id = $3',
+    [site, updatedAt, id],
+  )
+  await client.query('DELETE FROM user_deletes WHERE user_id = $1', [id])
+  const user = await getUserById(client, id)
+  await enqueue(client, op, id, user, updatedAt)
+  return user
+}
+
+async function clock(client) {
+  const stamped = await client.query('SELECT clock_timestamp() AS updated_at')
+  return stamped.rows[0].updated_at
+}
+
+async function writeTombstone(client, userId, updatedAt, site) {
+  await client.query(`
+    INSERT INTO user_deletes (user_id, updated_at, origin_site)
+    VALUES ($1, $2, $3)
+    ON CONFLICT (user_id) DO UPDATE
+    SET updated_at = EXCLUDED.updated_at, origin_site = EXCLUDED.origin_site
+  `, [userId, updatedAt, site])
+}
+
+// Same transaction as the user change. The sync process is what makes the
+// other site's primary catch up, so this row is not a second system of record.
+async function enqueue(client, op, userId, payload, updatedAt) {
+  await client.query(`
+    INSERT INTO outbox (op, user_id, payload, updated_at)
+    VALUES ($1, $2, $3, $4)
+  `, [op, userId, payload, updatedAt])
 }
 
 async function insertAddress(client, userId, address) {
@@ -222,6 +349,9 @@ async function phonesByUser(pool, userId) {
 }
 
 function toUser(row, phoneNumbers) {
+  const updatedAt = row.updated_at instanceof Date
+    ? row.updated_at.toISOString()
+    : row.updated_at
   return {
     id: row.id,
     firstName: row.first_name,
@@ -233,5 +363,7 @@ function toUser(row, phoneNumbers) {
       postalCode: row.postal_code,
     },
     phoneNumbers,
+    originSite: row.origin_site,
+    updatedAt,
   }
 }

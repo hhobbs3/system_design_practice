@@ -1,7 +1,10 @@
 CREATE TABLE users (
   id INTEGER PRIMARY KEY,
   first_name TEXT NOT NULL,
-  last_name TEXT NOT NULL
+  last_name TEXT NOT NULL,
+  -- seed, east, or west. A copied row keeps the site that wrote it.
+  origin_site TEXT NOT NULL DEFAULT 'seed',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE TABLE addresses (
@@ -16,4 +19,23 @@ CREATE TABLE phone_numbers (
   id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users (id),
   number TEXT NOT NULL
+);
+
+-- This site's writes. The sync process sends rows once sent_at is still null
+-- and the row is old enough to notice the lag, then sets sent_at.
+CREATE TABLE outbox (
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  op TEXT NOT NULL CHECK (op IN ('upsert', 'delete')),
+  user_id INTEGER NOT NULL,
+  payload JSONB,
+  updated_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  sent_at TIMESTAMPTZ
+);
+
+-- Stops an older copy from recreating a user this site already deleted.
+CREATE TABLE user_deletes (
+  user_id INTEGER PRIMARY KEY,
+  updated_at TIMESTAMPTZ NOT NULL,
+  origin_site TEXT NOT NULL
 );
