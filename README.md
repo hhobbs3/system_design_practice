@@ -1,8 +1,8 @@
 # Directory
 
-A user directory behind an nginx load balancer. Two web servers share one image, one Redis cache, and one PostgreSQL pair. A profile read checks Redis first. A miss loads the user from the replica and stores it for 60 seconds. Writes go to the primary, and an edit or delete drops the cached profile.
+A user directory behind an nginx load balancer. JS, CSS, and images sit on an origin server. The browser loads them from an edge that keeps each object for 30 seconds. Two web servers share one image, one Redis cache, and one PostgreSQL pair. A profile read checks Redis first. A miss loads the user from the replica and stores it for 60 seconds. Writes go to the primary, and an edit or delete drops the cached profile.
 
-This is step 6 of a local walkthrough of Chapter 1 in *System Design Interview* by Alex Xu (ByteByteGo). The full sequence, from a single server through replication, cache, and sharding, is in [DESIGN.md](DESIGN.md).
+This is step 7 of a local walkthrough of Chapter 1 in *System Design Interview* by Alex Xu (ByteByteGo). The full sequence, from a single server through replication, cache, a CDN, and sharding, is in [DESIGN.md](DESIGN.md).
 
 ## Run
 
@@ -18,14 +18,84 @@ docker compose up --build
 | John Smith (user 12) | http://localhost:8080/users/12 |
 | Same user as JSON | http://localhost:8080/api/users/12 |
 | The server that answered | http://localhost:8080/health |
+| Edge | http://localhost:8081 |
+| Origin | http://localhost:8082 |
+| Logo through the edge | http://localhost:8081/images/logo.png?v=1 |
 
-`docker compose ps` shows six services. `lb` publishes port `8080` and proxies to the web tier. `web1` and `web2` publish nothing: only containers on the Compose network can reach them. `redis` is the same, at `redis:6379`. `postgres-primary` and `postgres-replica` listen at `postgres-primary:5432` and `postgres-replica:5432`. Each web log says it connected to the primary, to the replica, and to Redis.
+`docker compose ps` shows eight services. `lb` publishes port `8080` and proxies to the web tier. `edge` publishes `8081`. `origin` publishes `8082`. The browser is the client for those two, which is why they have host ports. `web1` and `web2` publish nothing: only containers on the Compose network can reach them. `redis` is the same, at `redis:6379`. `postgres-primary` and `postgres-replica` listen at `postgres-primary:5432` and `postgres-replica:5432`. Each web log says it connected to the primary, to the replica, and to Redis.
 
-The home page reads `/health` and shows `X-Server-Id`. The user list shows `X-Db-Role` for that read. A profile shows `X-Cache`. Reload the page and the server id changes between `web1` and `web2`.
+The home page reads `/health` and shows `X-Server-Id`. The logo block shows which host served the file and `X-Cache-Status` when the edge did. The user list shows `X-Db-Role` for that read. A profile shows `X-Cache` for Redis. Reload the page and the server id changes between `web1` and `web2`.
 
-Stop the foreground process with Ctrl+C. `docker compose down` removes the containers and leaves the named volumes `postgres_primary_data` and `postgres_replica_data`. Redis has no volume, so the cache disappears with its container. `docker compose down -v` also deletes the database volumes. The next start creates empty databases, runs `db/schema.sql` and `db/seed.sql` on the primary, and clones that into the replica.
+Stop the foreground process with Ctrl+C. `docker compose down` removes the containers and leaves the named volumes `postgres_primary_data` and `postgres_replica_data`. Redis has no volume, and the edge cache is only the container's disk, so both caches disappear with their containers. The origin files are in the origin image. `docker compose down -v` also deletes the database volumes. The next start creates empty databases, runs `db/schema.sql` and `db/seed.sql` on the primary, and clones that into the replica.
 
-After a code change, run `docker compose up --build` so the web image is rebuilt.
+After a code change, run `docker compose up --build` so the web image and the origin image are rebuilt. The edge uses the stock nginx image and the config in `edge/nginx.conf`.
+
+## CDN
+
+The HTML document is still the web tier, at port `8080`. That document decides where the static files come from. It asks the edge at port `8081`. If the edge does not answer, it loads the same paths from the origin at port `8082`. JS imports stay relative to whichever host served the entry script, so a fallback does not keep requesting the edge.
+
+The origin is the stand-in for object storage. It stores the built JS and CSS under `/assets` and images under `/images`. The logo is `/images/logo.png`. Profile photo uploads land in that same image store in a later step. The origin sends `Cache-Control: public, max-age=30` and `X-Origin: origin`.
+
+The edge is nginx `proxy_cache` in front of the origin. The cache key is the method plus the request URI, query string included. A stored 200 lives for the origin's 30 second `max-age`. The edge adds `X-Cache-Status`. The zone holds at most 64mb, and nginx removes the least recently used file when it is full. The origin still has the file.
+
+The page logo is one GET of `logo.png?v=1`, with the browser cache skipped, so the status you see is the edge's. The first GET is a miss. Load again and it is a hit. Change the version and the new URL is a miss.
+
+```powershell
+curl.exe -sI "http://localhost:8081/images/logo.png?v=1"
+curl.exe -sI "http://localhost:8081/images/logo.png?v=1"
+curl.exe -sI "http://localhost:8081/images/logo.png?v=2"
+```
+
+The first response has `X-Cache-Status: MISS` and `X-Origin: origin`. The second has `X-Cache-Status: HIT`. `v=2` is a miss again. `curl.exe -sI` sends HEAD. The page sends GET. The method is part of the cache key, so those curls and the logo on the page are separate entries. Wait 30 seconds and request `v=1` again: `X-Cache-Status` is `EXPIRED`, the edge fetches a new copy, and the request after that is `HIT`. The edge log line for each request is `cache=MISS`, `cache=HIT`, or `cache=EXPIRED`:
+
+```powershell
+docker compose logs edge --tail 20
+```
+
+A hit does not call the origin. After the two `v=1` requests above, the origin log has one `logo.png?v=1` line, from the miss. The unversioned `logo.png` lines are health checks:
+
+```powershell
+docker compose logs origin --tail 20
+```
+
+The edge health check requests `/images/logo.png` with no query string, so it does not fill the `?v=1` entry.
+
+Directly from the origin there is no edge status:
+
+```powershell
+curl.exe -sI "http://localhost:8082/images/logo.png?v=1"
+```
+
+`X-Origin` is `origin`, `Cache-Control` is `public, max-age=30`, and there is no `X-Cache-Status`.
+
+JS and CSS take the same path. After a reload, the document requests under port `8081` in the browser's network panel carry `X-Cache-Status`. The browser may also keep those files for 30 seconds because of `max-age`. The logo widget asks the edge on every load so the hit and the miss stay visible. `http://localhost:8080/assets/` and `http://localhost:8080/images/` are not where the files live. Those paths answer `404` from the web tier.
+
+Stop the edge and reload the site:
+
+```powershell
+docker compose stop edge
+```
+
+The page still loads. The logo block says the file host is `origin`, and `X-Cache-Status` is `none`. Start the edge and reload. The file host is `edge` again.
+
+```powershell
+docker compose start edge
+```
+
+A fresh copy can still be a hit after the origin is stopped. Warm the URL, stop the origin, and request it again before the 30 seconds run out:
+
+```powershell
+curl.exe -sI "http://localhost:8081/images/logo.png?v=1"
+curl.exe -sI "http://localhost:8081/images/logo.png?v=1"
+docker compose stop origin
+curl.exe -sI "http://localhost:8081/images/logo.png?v=1"
+curl.exe -sI "http://localhost:8081/images/logo.png?v=9"
+docker compose start origin
+```
+
+The third `v=1` response is `HIT`. `v=9` is `504` with `X-Cache-Status: MISS`. The edge has nothing stored for it, and it gives up on the origin after about a second. After the stored `v=1` copy expires, the edge tries the origin again. That request is `504` with `X-Cache-Status: EXPIRED` until the origin is back.
+
+The edge cache is the container's disk. Stopping the edge leaves those files in place, so starting it again can still answer a hit until the TTL has passed. `docker compose down` removes the container, and the next start is a miss.
 
 ## Read-through cache
 
@@ -179,12 +249,14 @@ Redis stores one profile response for 60 seconds, or until the key is the least 
 
 ## Architecture
 
-A browser resolves `localhost` and sends HTTP to nginx. nginx forwards the request to `web1` or `web2`. That process serves the React app and the JSON API. A profile read checks Redis. A hit returns the stored JSON. A miss uses `postgres-replica`, unless that connection fails, in which case the same query runs on the primary, and the result is stored for 60 seconds. A write uses `postgres-primary`, and an update or delete removes the Redis key. The primary streams its write-ahead log to the replica. The user list always uses the replica path and is not stored in Redis.
+A browser resolves `localhost` and sends the page request to nginx on port `8080`. nginx forwards that request to `web1` or `web2`. That process serves the HTML and the JSON API. The HTML then asks the edge for JS, CSS, and images. The edge serves a stored copy or fetches the file from the origin and stores it for 30 seconds. If the edge does not answer, the browser asks the origin for the same path. A profile read checks Redis. A hit returns the stored JSON. A miss uses `postgres-replica`, unless that connection fails, in which case the same query runs on the primary, and the result is stored for 60 seconds. A write uses `postgres-primary`, and an update or delete removes the Redis key. The primary streams its write-ahead log to the replica. The user list always uses the replica path and is not stored in Redis.
 
 ```mermaid
 flowchart LR
   browser[Browser]
   lb["nginx :8080"]
+  edge["edge :8081"]
+  origin["origin :8082"]
   web1["web1, 0.50 CPU, 128 MB"]
   web2["web2, 0.50 CPU, 128 MB"]
   redis[("Redis")]
@@ -192,6 +264,9 @@ flowchart LR
   replica[("postgres-replica")]
 
   browser --> lb
+  browser -->|JS, CSS, images| edge
+  browser -->|edge down| origin
+  edge --> origin
   lb --> web1
   lb --> web2
   web1 --> redis
@@ -203,17 +278,18 @@ flowchart LR
   primary -->|WAL| replica
 ```
 
-`nginx/nginx.conf` is the public entry. `server/src/index.js` handles a request that reaches a web server in this order:
+`nginx/nginx.conf` is the public entry for the site. `edge/nginx.conf` is the CDN cache. `origin/nginx.conf` is the file server. `server/src/index.js` handles a request that reaches a web server in this order:
 
 1. Set `X-Server-Id` to this container’s `SERVER_NAME`.
 2. `GET /health` returns that name, the process RSS, and the container CPU and memory limits.
 3. `GET /api/users` reads the replica and returns JSON. `X-Db-Role` is `replica`, or `primary` with `X-Db-Fallback: replica` when the replica did not answer.
 4. `GET /api/users/:id` checks Redis. A hit returns the stored profile with `X-Cache: HIT`. A miss reads the replica, or the primary when the replica did not answer, stores the user for 60 seconds, and returns it with `X-Cache: MISS`.
 5. `POST /api/users`, `PUT /api/users/:id`, and `DELETE /api/users/:id` write the primary. `X-Db-Role` is `primary`. The update and the delete also remove that user's Redis key.
-6. Any other path that matches a built file (the React app, CSS, JS) is returned as that file.
-7. Any other non-API path gets `index.html`. The React router then renders the list or a profile. A direct visit to `/users/12` works because of this.
+6. A file that is still on this server (`index.html`, the favicon) is returned as that file.
+7. `/assets` and `/images` answer `404`. Those files are on the origin.
+8. Any other non-API path gets `index.html`. The React router then renders the list or a profile. A direct visit to `/users/12` works because of this.
 
-The image build does the split once: the Dockerfile compiles the React app, then the runtime image runs Node with those static files and the API. `web1` and `web2` run that image. Each opens a pool to `DATABASE_WRITE_URL`, a pool to `DATABASE_READ_URL`, and a client to `REDIS_URL`. Schema and seed belong to the primary, in `db/schema.sql` and `db/seed.sql`, which Postgres runs only when the primary volume is empty. `db/primary-init.sh` creates the `replicator` role on that same first start. `db/replica-entrypoint.sh` clones the primary into the replica volume if that volume is empty, then starts Postgres as a hot standby.
+The image build compiles the React app once. The web image keeps `index.html` and the favicon and runs the API. The origin image keeps the JS, CSS, and images. `web1` and `web2` run the web image. Each opens a pool to `DATABASE_WRITE_URL`, a pool to `DATABASE_READ_URL`, and a client to `REDIS_URL`. Schema and seed belong to the primary, in `db/schema.sql` and `db/seed.sql`, which Postgres runs only when the primary volume is empty. `db/primary-init.sh` creates the `replicator` role on that same first start. `db/replica-entrypoint.sh` clones the primary into the replica volume if that volume is empty, then starts Postgres as a hot standby.
 
 ## API
 
@@ -276,17 +352,20 @@ The application role is `directory` with password `directory`. The replica conne
 
 | Path | Role |
 | --- | --- |
-| `client/` | React + Vite source. The image build emits the static site. |
+| `client/` | React + Vite source. The image build emits the HTML for the web tier and the JS, CSS, and images for the origin |
+| `client/public/images/logo.png` | The logo the edge caches. The version query is added in the page |
 | `server/src/index.js` | The HTTP server, `X-Server-Id`, `X-Db-Role`, `X-Cache`, and the user routes |
 | `server/src/cache.js` | Read-through Redis cache, 60 second TTL, and invalidation |
 | `server/src/db.js` | Reads, writes, and replica fallback |
 | `server/src/userInput.js` | Checks a create or update body |
 | `nginx/nginx.conf` | The load balancer. Port 8080 on the host, web servers on the Compose network |
+| `edge/nginx.conf` | The CDN edge. `proxy_cache`, 30 second TTL from the origin, `X-Cache-Status` |
+| `origin/nginx.conf` | The origin file server. `Cache-Control` and `X-Origin` |
 | `db/schema.sql` | Tables, applied when the primary volume is first created |
 | `db/seed.sql` | The five users, applied with the schema |
 | `db/primary-init.sh` | Replication role and `pg_hba.conf` line, applied with the schema |
 | `db/replica-entrypoint.sh` | Clone the primary, then run as a hot standby |
 | `scripts/promote-replica.ps1` | Stop the primary and promote the replica |
-| `Dockerfile` | Multi-stage image: build the client, then run the server. `web1` and `web2` both run it |
-| `docker-compose.yml` | `lb` on port `8080`, `web1` and `web2` with a CPU and memory cap and no host port, Redis, and a primary and replica with no published port |
+| `Dockerfile` | Multi-stage image. `web` serves HTML and the API. `origin` serves the built assets and images. `web1` and `web2` run `web` |
+| `docker-compose.yml` | `lb` on `8080`, `edge` on `8081`, `origin` on `8082`, `web1` and `web2` with a CPU and memory cap and no host port, Redis, and a primary and replica with no published port |
 | `DESIGN.md` | Later steps in the chapter |

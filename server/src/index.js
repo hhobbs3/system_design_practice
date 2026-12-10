@@ -216,6 +216,17 @@ app.delete('/api/users/:id', async (req, res, next) => {
   }
 })
 
+// JS, CSS, and images live on the origin. The edge caches them. A request
+// that still arrives here is the HTML document or the favicon, not those files.
+function staticElsewhere(_req, res) {
+  res
+    .status(404)
+    .type('text/plain')
+    .send('This file is on the origin. The browser loads it through the edge.')
+}
+
+app.use('/assets', staticElsewhere)
+app.use('/images', staticElsewhere)
 app.use(express.static(staticDir))
 
 app.use((req, res) => {

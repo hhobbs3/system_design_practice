@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { BrowserRouter, Link, Route, Routes, useLocation } from 'react-router-dom'
+import CdnLogo from './CdnLogo.jsx'
 import UserList from './pages/UserList.jsx'
 import UserProfile from './pages/UserProfile.jsx'
 
@@ -67,17 +68,18 @@ export default function App() {
       <div className="sheet">
         <header className="mast">
           <div>
-            <p className="kicker">Cache</p>
+            <p className="kicker">CDN</p>
             <h1>
               <Link to="/">Directory</Link>
             </h1>
           </div>
-          <p className="kicker">Redis, 60 second TTL</p>
+          <p className="kicker">Edge, 30 second TTL</p>
         </header>
         <p className="lede">
-          nginx still sends each request to web1 or web2. A profile read checks Redis first. A miss loads the user from postgres-replica and stores the row for 60 seconds. A hit is served from Redis. The id below is the web server that answered this health check. A profile shows X-Cache. The user list still reads the replica and shows X-Db-Role.
+          This page comes from the load balancer. The JS, CSS, and logo are files on origin, and the browser asks the edge for them. A miss at the edge is fetched from origin and stored for 30 seconds. The next request for that URL is a hit. The logo uses a version query, so v=2 is a different object from v=1. If the edge is stopped, reload and the same files come from origin. A profile still checks Redis and shows X-Cache. The logo line is X-Cache-Status from the edge.
         </p>
         <ServerCap />
+        <CdnLogo />
         <Routes>
           <Route path="/" element={<UserList />} />
           <Route path="/users/:id" element={<UserProfile />} />

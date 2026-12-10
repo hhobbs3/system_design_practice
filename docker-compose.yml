@@ -12,9 +12,12 @@ services:
         condition: service_healthy
 
   # Same image, same databases, no host port. The cap is still per server.
+  # The image build's last stage is the web server. origin is an earlier stage.
   web1: &web
     image: directory-web
-    build: .
+    build:
+      context: .
+      target: web
     hostname: web1
     environment:
       DATABASE_WRITE_URL: postgres://directory:directory@postgres-primary:5432/directory
@@ -119,6 +122,40 @@ services:
       timeout: 5s
       retries: 40
       start_period: 5s
+
+  # Static files. The browser can open this directly when the edge is stopped.
+  origin:
+    image: directory-origin
+    build:
+      context: .
+      target: origin
+    ports:
+      - "8082:80"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/images/logo.png"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 2s
+
+  # CDN edge. Caches origin responses for the origin's Cache-Control TTL.
+  # The health check uses the logo with no version query, so it does not warm
+  # logo.png?v=1, which is the URL the page requests.
+  edge:
+    image: nginx:1.27-alpine
+    ports:
+      - "8081:80"
+    volumes:
+      - ./edge/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      origin:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/images/logo.png"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 2s
 
 volumes:
   postgres_primary_data:
