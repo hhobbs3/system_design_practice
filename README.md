@@ -1,8 +1,8 @@
 # Directory
 
-A user directory in two sites, East and West. A router on port `8080` is the stand-in for geoDNS: `X-Region` or the region control picks a site, and a site that does not answer is skipped for the other one. Each site has a load balancer, two web servers, Redis, a PostgreSQL primary, and a replica. Both sites run the image tag `directory-web:step9`. A user write is stored on that site's primary and copied to the other site after about two seconds. Sign-in stays in the site's Redis. JS, CSS, and images sit on one origin. The browser loads them from an edge that keeps each object for 30 seconds.
+A user directory in two sites, East and West. A router on port `8080` is the stand-in for geoDNS: `X-Region` or the region control picks a site, and a site that does not answer is skipped for the other one. Each site has a load balancer, two web servers, Redis, a PostgreSQL primary, and a replica. Both sites run the image tag `directory-web:step10`. A user write is stored on that site's primary and copied to the other site after about two seconds. Sign-in stays in the site's Redis. JS, CSS, and images sit on one origin. The browser loads them from an edge that keeps each object for 30 seconds. A profile photo is stored on that origin by the web server, and a worker resizes it from a RabbitMQ job.
 
-This is step 9 of a local walkthrough of Chapter 1 in *System Design Interview* by Alex Xu (ByteByteGo). The full sequence, from a single server through replication, cache, a CDN, a stateless web tier, and sharding, is in [DESIGN.md](DESIGN.md).
+This is step 10 of a local walkthrough of Chapter 1 in *System Design Interview* by Alex Xu (ByteByteGo). The full sequence, from a single server through replication, cache, a CDN, a stateless web tier, and sharding, is in [DESIGN.md](DESIGN.md).
 
 ## Run
 
@@ -28,8 +28,9 @@ Start both sites and the public tier:
 | Edge | http://localhost:8081 |
 | Origin | http://localhost:8082 |
 | Logo through the edge | http://localhost:8081/images/logo.png?v=1 |
+| RabbitMQ management | http://localhost:15672 |
 
-The script creates a shared network, builds `directory-web:step9` in the east project, starts west on that same tag, then starts the router, the edge, and the origin. `docker compose ps` shows `router`, `edge`, and `origin`. The site projects are separate:
+The script creates a shared network, builds `directory-web:step10` in the east project, starts west on that same tag, then starts the router, the edge, the origin, RabbitMQ, and one worker. `docker compose ps` shows `router`, `edge`, `origin`, `rabbitmq`, and `worker`. The site projects are separate:
 
 ```powershell
 $env:SITE = 'east'; $env:PEER = 'west'
@@ -53,7 +54,79 @@ West is the same file with the names swapped. `docker compose` with no `-f`, fro
 
 Stop everything with `.\scripts\down.ps1`. That leaves each site's database volumes. Redis has no volume, and the edge cache is only the container's disk, so the profile cache, the sessions, and the edge cache disappear with their containers. The origin files are in the origin image. `.\scripts\down.ps1 -Volumes` also deletes the database volumes. The next start runs `db/schema.sql` and `db/seed.sql` on each primary and clones that into that site's replica.
 
-After a code change, run `.\scripts\up.ps1` again. East rebuilds `directory-web:step9`, and west runs that tag. The edge uses the stock nginx image and `edge/nginx.conf`. Each site's load balancer uses `nginx/nginx.conf`. The router uses `router/nginx.conf`.
+After a code change, run `.\scripts\up.ps1` again. East rebuilds `directory-web:step10`, and west and the worker run that tag. The edge uses the stock nginx image and `edge/nginx.conf`. Each site's load balancer uses `nginx/nginx.conf`. The router uses `router/nginx.conf`. RabbitMQ uses the management image. The origin image is rebuilt with the public project.
+
+## Message queue
+
+A profile photo is not resized inside the upload request. The web server stores the original on the origin, publishes one job, and returns. A worker consumes the job, writes a 256×256 JPEG back to the origin, and tells that site the photo is ready. The profile page says "Processing" until the status changes. RabbitMQ is the queue. The web servers and the workers are separate containers, so either side can be stopped or scaled on its own.
+
+RabbitMQ is in the public project, on the backbone network with the origin. The management UI is http://localhost:15672. Sign in as `directory` / `directory`. The queue is `photo-jobs` on the `/` vhost: http://localhost:15672/#/queues/%2F/photo-jobs. AMQP is not published on the host. Each web server joins the backbone so it can PUT the original and publish the job. It still has no host port. The worker is `directory-web:step10` with the command `node src/worker.js`. The stack starts one worker. A message stays in the queue until a worker acknowledges it.
+
+`POST /api/users/12/photo` takes the file as the body. `Content-Type` is `image/jpeg`, `image/png`, or `image/webp`. The limit is 5 MB. The API publishes `{ userId, site, originalPath, resizedPath }` first. If the broker does not confirm the job, the response is `503` and the user row is unchanged. It then PUTs the bytes to the origin at `/images/photos/12/original.jpg` (`.png` or `.webp` for the other two types). The PUT sends `X-Origin-Token: directory-origin`. A PUT without that token is `403`. A GET of the same path needs no token. The API stores `photo.status` as `processing` on that site's primary, through the same outbox as any other user write. The response is `202` and the user JSON. `photo.resizedPath` is null until the job finishes. `photo` is null when the user has no photo. The worker waits before it reads the original, so the PUT has finished.
+
+The worker holds the message unacknowledged for two seconds, which is long enough to see it in the management UI, then reads the original, resizes it to cover 256×256, and PUTs `/images/photos/12/resized.jpg`. It POSTs to that site's load balancer at `/internal/photos/12/ready`. The public router does not forward `/internal/`. The site sets `photo.status` to `ready`, stores that profile in Redis, and the outbox copies the row to the other site about two seconds later. The resized file lives on the one shared origin, so both sites request the same URL once the copied row says `ready`.
+
+The profile page polls `GET /api/users/12` while the status is `processing`. When it is `ready`, the page loads `resized.jpg` from the edge, or from the origin if the edge is stopped. The query `v` is the user's `updatedAt`, so a replacement is a different object at the edge.
+
+On the profile page, choose a JPEG, PNG, or WebP and use **Upload photo**. The same call from the shell, with a one-pixel PNG written into a temp file:
+
+```powershell
+[IO.File]::WriteAllBytes("$env:TEMP\directory-photo.png", [Convert]::FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABFTkSuQmCC"))
+curl.exe -s -D - -H "X-Region: east" -H "Content-Type: image/png" --data-binary "@$env:TEMP\directory-photo.png" http://localhost:8080/api/users/12/photo
+```
+
+The status line is `HTTP/1.1 202 Accepted`, `X-Site: east`, and `X-Db-Role: primary`. The JSON has `"photo": { "status": "processing", ... "resizedPath": null }`. The east web log says `published photo job for user 12 on east`. Open the queue in the management UI during the two second wait and the message is unacknowledged. Then:
+
+```powershell
+curl.exe -s -H "X-Region: east" http://localhost:8080/api/users/12
+curl.exe -sI "http://localhost:8081/images/photos/12/resized.jpg?v=1"
+```
+
+The user JSON has `"status": "ready"` and a `resizedPath`. The image response is `200`, `Content-Type: image/jpeg`, and `X-Cache-Status: MISS` the first time. A PUT to the origin without the token is rejected and stores nothing:
+
+```powershell
+curl.exe -s -D - -o NUL -X PUT -H "Content-Type: image/png" --data-binary "@$env:TEMP\directory-photo.png" http://localhost:8082/images/photos/12/original.png
+```
+
+That response is `403`.
+
+Stop the worker, upload for a second user, and the job waits in the queue. `messages_ready` on `photo-jobs` is at least 1. The profile stays on "Processing". Start the worker and the job finishes. The page updates without a reload.
+
+```powershell
+docker compose -p directory -f docker-compose.yml stop worker
+curl.exe -s -D - -H "X-Region: east" -H "Content-Type: image/png" --data-binary "@$env:TEMP\directory-photo.png" http://localhost:8080/api/users/3/photo
+curl.exe -s -u directory:directory http://localhost:15672/api/queues/%2F/photo-jobs
+docker compose -p directory -f docker-compose.yml start worker
+```
+
+The Ada Okonkwo profile, http://localhost:8080/users/3, shows the resized image after the worker logs `resized user 3`. Give it a few seconds. The queue API's `messages_ready` goes back to 0.
+
+Scale the worker to two containers. Each job is delivered to one of them. Upload two photos and the log lines come from two containers:
+
+```powershell
+docker compose -p directory -f docker-compose.yml up -d --scale worker=2
+curl.exe -s -o NUL -D - -H "X-Region: east" -H "Content-Type: image/png" --data-binary "@$env:TEMP\directory-photo.png" http://localhost:8080/api/users/7/photo
+curl.exe -s -o NUL -D - -H "X-Region: east" -H "Content-Type: image/png" --data-binary "@$env:TEMP\directory-photo.png" http://localhost:8080/api/users/18/photo
+docker compose -p directory -f docker-compose.yml logs worker --tail 20
+```
+
+The two `resized user` lines are prefixed with different worker container names. Return to one worker when you are done:
+
+```powershell
+docker compose -p directory -f docker-compose.yml up -d --scale worker=1
+```
+
+Stop RabbitMQ and the rest of the site still serves. The upload returns `503` and `{ "error": "Queue is unavailable" }`. Start it again before the next photo. The worker reconnects on its own.
+
+```powershell
+docker compose -p directory -f docker-compose.yml stop rabbitmq
+curl.exe -s -D - -H "X-Region: east" -H "Content-Type: image/png" --data-binary "@$env:TEMP\directory-photo.png" http://localhost:8080/api/users/24/photo
+docker compose -p directory -f docker-compose.yml start rabbitmq
+```
+
+The photo row is copied to the other site with the user, on the same two second lag as any other write. The file is not in that copy. After the worker has finished and the lag has passed, a West read of user 12 includes `"status": "ready"` and `"originSite": "east"` if East took the upload.
+
+Uploaded objects live on the origin container's disk. `.\scripts\down.ps1` removes that container, and the next start has the logo again and no photos. RabbitMQ has no volume, so the queue is empty after a down as well. Database volumes are unchanged.
 
 ## Data centers
 
@@ -189,7 +262,7 @@ Sign in again. Refresh. `X-Server-Id` can change, `X-Session` stays `HIT`, and `
 
 The HTML document is still the web tier, at port `8080`. That document decides where the static files come from. It asks the edge at port `8081`. If the edge does not answer, it loads the same paths from the origin at port `8082`. JS imports stay relative to whichever host served the entry script, so a fallback does not keep requesting the edge.
 
-The origin is the stand-in for object storage. It stores the built JS and CSS under `/assets` and images under `/images`. The logo is `/images/logo.png`. Profile photo uploads land in that same image store in a later step. The origin sends `Cache-Control: public, max-age=30` and `X-Origin: origin`.
+The origin is the stand-in for object storage. It stores the built JS and CSS under `/assets` and images under `/images`. The logo is `/images/logo.png`. Profile photos are PUT under `/images/photos/` by the API and the worker. The origin sends `Cache-Control: public, max-age=30` and `X-Origin: origin`.
 
 The edge is nginx `proxy_cache` in front of the origin. The cache key is the method plus the request URI, query string included. A stored 200 lives for the origin's 30 second `max-age`. The edge adds `X-Cache-Status`. The zone holds at most 64mb, and nginx removes the least recently used file when it is full. The origin still has the file.
 
@@ -442,7 +515,7 @@ flowchart LR
 10. `/assets` and `/images` answer `404`. Those files are on the origin.
 11. Any other non-API path gets `index.html`. The React router then renders the list or a profile. A direct visit to `/users/12` works because of this.
 
-The image build compiles the React app once. The tag is `directory-web:step9`. The web image keeps `index.html` and the favicon and runs the API. The same image runs `sync` with `node src/sync.js`. The origin image keeps the JS, CSS, and images. Both sites run that web tag. Each web server opens a pool to `DATABASE_WRITE_URL`, a pool to `DATABASE_READ_URL`, and a client to `REDIS_URL`. Schema and seed belong to each primary, in `db/schema.sql` and `db/seed.sql`, which Postgres runs only when that primary volume is empty. `db/primary-init.sh` creates the `replicator` role on that same first start. `db/replica-entrypoint.sh` clones the primary into the replica volume if that volume is empty, then starts Postgres as a hot standby.
+The image build compiles the React app once. The tag is `directory-web:step10`. The web image keeps `index.html` and the favicon and runs the API. The same image runs `sync` with `node src/sync.js` and the worker with `node src/worker.js`. The origin image keeps the JS, CSS, and images, and a writable `images/photos` directory. Both sites run that web tag. Each web server opens a pool to `DATABASE_WRITE_URL`, a pool to `DATABASE_READ_URL`, and a client to `REDIS_URL`. It connects to RabbitMQ when a photo is uploaded. Schema and seed belong to each primary, in `db/schema.sql` and `db/seed.sql`, which Postgres runs only when that primary volume is empty. `db/primary-init.sh` creates the `replicator` role on that same first start. `db/replica-entrypoint.sh` clones the primary into the replica volume if that volume is empty, then starts Postgres as a hot standby. A primary created before this step gains `photo_status` and `photo_ext` when its web server starts.
 
 ## API
 
@@ -459,7 +532,8 @@ Every response includes `X-Site: east` or `X-Site: west`, and `X-Server-Id: web1
 | `GET /api/users/999` | Redis, then the replica on a miss | `404` and `{ "error": "User not found" }`. A missing user is not stored |
 | `GET /api/users/abc` | neither | `400` and `{ "error": "User id must be a number" }` |
 | `POST /api/users` | primary | `201` and the created user. The id is assigned on the primary |
-| `PUT /api/users/12` | primary, then Redis `DEL` | The updated user. The cached profile is removed |
+| `PUT /api/users/12` | primary, then Redis `DEL` | The updated user. The cached profile is removed. A photo already on the row stays |
+| `POST /api/users/12/photo` | origin, primary, RabbitMQ | `202` and the user with `photo.status` `processing`. The body is the file |
 | `DELETE /api/users/12` | primary, then Redis `DEL` | `204` and an empty body. The cached profile is removed |
 
 `POST /api/session` takes `{ "userId": 12 }`. A missing user id, or a user id that is not a positive integer, returns `400`.
@@ -482,7 +556,7 @@ Every response includes `X-Site: east` or `X-Site: west`, and `X-Server-Id: web1
 
 `phoneNumbers` can be empty. Each number is one entry. A missing field, a non-numeric postal code, or more than 10 numbers returns `400` and `{ "error": "..." }`.
 
-User 12 is the object shape used in the chapter, plus `originSite` and `updatedAt` from this step. A seed row has `"originSite": "seed"`. A row written on a site keeps that site's name after it is copied. The profile page prints this payload under **API response**.
+User 12 is the object shape used in the chapter, plus `originSite`, `updatedAt`, and `photo`. A seed row has `"originSite": "seed"` and `"photo": null`. A row written on a site keeps that site's name after it is copied. The profile page prints this payload under **API response**.
 
 ## Data
 
@@ -490,7 +564,7 @@ Each site has its own `directory` database. The replica catches up from that sit
 
 | Table | Holds |
 | --- | --- |
-| `users` | `id`, first name, last name, `origin_site`, `updated_at` |
+| `users` | `id`, first name, last name, `origin_site`, `updated_at`, `photo_status`, `photo_ext` |
 | `addresses` | One address per user: street, city, state, postal code |
 | `phone_numbers` | Zero or more numbers per user |
 | `outbox` | Writes waiting to be copied, then `sent_at` once they have been |
@@ -506,7 +580,7 @@ Seeded users:
 | 24 | Priya Raman | San Jose |
 | 12 | John Smith | New York |
 
-The application role is `directory` with password `directory`. The replica connects as `replicator` with password `replicator`. The replicate token is `directory-replicate`. Redis has no password. All of these are only for this local Compose network. Redis and both Postgres services on a site are unreachable from the host. The other site reaches a primary only through `/internal/replicate` on that site's load balancer.
+The application role is `directory` with password `directory`. The replica connects as `replicator` with password `replicator`. The replicate token is `directory-replicate`. The origin PUT token is `directory-origin`. RabbitMQ uses the same `directory` / `directory` login as Postgres, and its management UI is on the host. Redis has no password. All of these are only for this local Compose network. Redis and both Postgres services on a site are unreachable from the host. The other site reaches a primary only through `/internal/replicate` on that site's load balancer. The worker reaches it through `/internal/photos/:id/ready`.
 
 ## Layout
 
@@ -515,7 +589,11 @@ The application role is `directory` with password `directory`. The replica conne
 | `client/` | React + Vite source. The image build emits the HTML for the web tier and the JS, CSS, and images for the origin |
 | `client/public/images/logo.png` | The logo the edge caches. The version query is added in the page |
 | `client/src/SessionBar.jsx` | The signed-in line, and sign-out |
-| `server/src/index.js` | The HTTP server, `X-Server-Id`, `X-Site`, `X-Db-Role`, `X-Cache`, `X-Session`, and the user, session, and replicate routes |
+| `server/src/index.js` | The HTTP server, `X-Server-Id`, `X-Site`, `X-Db-Role`, `X-Cache`, `X-Session`, and the user, session, photo, and replicate routes |
+| `server/src/worker.js` | Consumes `photo-jobs`, resizes the original, and marks the photo ready |
+| `server/src/queue.js` | Publishes a durable photo job and waits for the broker to confirm it |
+| `server/src/origin.js` | PUT and GET against the origin, with the origin token on PUT |
+| `server/src/photos.js` | Queue name, content types, and the origin paths for a photo |
 | `server/src/sync.js` | Reads this site's outbox and copies it to the other site after the delay |
 | `server/src/sessions.js` | Session id, per-site cookie, Redis key, and the in-memory map used by the sticky drill |
 | `server/src/cache.js` | Read-through Redis cache, 60 second TTL, and invalidation |
@@ -525,16 +603,16 @@ The application role is `directory` with password `directory`. The replica conne
 | `nginx/nginx.conf` | One site's load balancer. No host port, web servers on that site's network, no sticky session |
 | `nginx/nginx.sticky.conf` | The same balancer with `ip_hash`, for the in-memory drill |
 | `edge/nginx.conf` | The CDN edge. `proxy_cache`, 30 second TTL from the origin, `X-Cache-Status` |
-| `origin/nginx.conf` | The origin file server. `Cache-Control` and `X-Origin` |
+| `origin/nginx.conf` | The origin file server. `Cache-Control`, `X-Origin`, and PUT for `/images/photos/` |
 | `db/schema.sql` | Tables, applied when a primary volume is first created |
 | `db/seed.sql` | The five users, applied with the schema on each site |
 | `db/primary-init.sh` | Replication role and `pg_hba.conf` line, applied with the schema |
 | `db/replica-entrypoint.sh` | Clone the primary, then run as a hot standby |
-| `scripts/up.ps1` | Create the shared network, start east, start west on the same image tag, start the router |
+| `scripts/up.ps1` | Create the shared network, start east, start west on the same image tag, start the public tier |
 | `scripts/down.ps1` | Stop all three projects. `-Volumes` drops the database volumes |
 | `scripts/promote-replica.ps1` | Stop one site's primary and promote that site's replica |
-| `Dockerfile` | Multi-stage image. `web` is tagged `directory-web:step9` and serves HTML and the API. `origin` serves the built assets and images |
-| `docker-compose.yml` | The router on `8080`, the edge on `8081`, and the origin on `8082` |
+| `Dockerfile` | Multi-stage image. `web` is tagged `directory-web:step10` and serves HTML and the API. The worker runs that same image. `origin` serves the built assets and images |
+| `docker-compose.yml` | The router on `8080`, the edge on `8081`, the origin on `8082`, RabbitMQ on `15672`, and the worker |
 | `sites/docker-compose.yml` | One site: load balancer, `web1`, `web2`, `sync`, Redis, primary, and replica. Run it twice, as projects `east` and `west` |
 | `sites/docker-compose.sticky.yml` | Override for one site: `SESSION_STORE=memory` and the sticky nginx config |
 | `DESIGN.md` | Later steps in the chapter |

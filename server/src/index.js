@@ -6,15 +6,21 @@ import {
   applyRemote,
   createUser,
   deleteUser,
+  ensurePhotoColumns,
   getUserById,
   getUsers,
   isUnavailable,
+  markPhotoReady,
   openDatabase,
   openPool,
+  setPhoto,
   updateUser,
   withReplica,
 } from './db.js'
 import { closeCache, getCachedUser, invalidateUser, openCache, setCachedUser } from './cache.js'
+import { OriginStoreError, putOrigin } from './origin.js'
+import { photoPaths, photoTypes } from './photos.js'
+import { closeQueue, publishPhotoJob, QueueUnavailable } from './queue.js'
 import {
   SessionStoreUnavailable,
   clearSessionCookie,
@@ -37,6 +43,9 @@ const redisUrl = process.env.REDIS_URL
 const sessionStoreName = process.env.SESSION_STORE || 'redis'
 const serverName = process.env.SERVER_NAME || os.hostname()
 const replicateToken = process.env.REPLICATE_TOKEN
+const originUrl = process.env.ORIGIN_URL
+const originToken = process.env.ORIGIN_TOKEN
+const rabbitUrl = process.env.RABBITMQ_URL
 
 function readFirst(paths) {
   for (const file of paths) {
@@ -134,8 +143,8 @@ function markRole(res, role, fallback) {
   if (fallback) res.set('X-Db-Fallback', 'replica')
 }
 
-if (!writeUrl || !readUrl || !redisUrl || !replicateToken) {
-  console.error('DATABASE_WRITE_URL, DATABASE_READ_URL, REDIS_URL, and REPLICATE_TOKEN are required')
+if (!writeUrl || !readUrl || !redisUrl || !replicateToken || !originUrl || !originToken || !rabbitUrl) {
+  console.error('DATABASE_WRITE_URL, DATABASE_READ_URL, REDIS_URL, REPLICATE_TOKEN, ORIGIN_URL, ORIGIN_TOKEN, and RABBITMQ_URL are required')
   process.exit(1)
 }
 if (site !== 'east' && site !== 'west') {
@@ -148,6 +157,7 @@ if (sessionStoreName !== 'redis' && sessionStoreName !== 'memory') {
 }
 
 const primary = await openDatabase(writeUrl, 'primary')
+await ensurePhotoColumns(primary)
 const replica = openPool(readUrl, 'replica')
 try {
   const { rows } = await replica.query('SELECT pg_is_in_recovery() AS recovery')
@@ -293,6 +303,29 @@ app.post('/internal/replicate', express.json({ limit: '32kb' }), async (req, res
   }
 })
 
+// The worker on the backbone calls this through the site load balancer.
+// The public router does not forward /internal/.
+app.post('/internal/photos/:id/ready', express.json({ limit: '4kb' }), async (req, res, next) => {
+  if (req.get('X-Replicate-Token') !== replicateToken) {
+    res.status(401).json({ error: 'Replication token was rejected' })
+    return
+  }
+  const id = userId(req, res)
+  if (id == null) return
+  try {
+    const user = await markPhotoReady(primary, id, site)
+    if (!user) {
+      res.status(404).json({ error: 'User not found' })
+      return
+    }
+    await setCachedUser(cache, id, user)
+    console.log(`photo ready for user ${id} on ${site}`)
+    res.status(204).end()
+  } catch (err) {
+    next(err)
+  }
+})
+
 app.get('/api/users', async (_req, res, next) => {
   try {
     const read = await withReplica(replica, primary, (pool) => getUsers(pool))
@@ -371,6 +404,54 @@ app.put('/api/users/:id', express.json({ limit: '32kb' }), async (req, res, next
   }
 })
 
+// The response is 202 because the resized file does not exist yet. The worker
+// writes it and then calls /internal/photos/:id/ready on this site.
+app.post('/api/users/:id/photo', express.raw({ type: () => true, limit: '5mb' }), async (req, res, next) => {
+  const id = userId(req, res)
+  if (id == null) return
+  const contentType = (req.get('Content-Type') || '').split(';')[0].trim().toLowerCase()
+  const ext = photoTypes[contentType]
+  if (!ext) {
+    res.status(400).json({ error: 'Photo must be a JPEG, PNG, or WebP' })
+    return
+  }
+  if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+    res.status(400).json({ error: 'Photo is empty' })
+    return
+  }
+  const paths = photoPaths(id, ext)
+  try {
+    const existing = await getUserById(primary, id)
+    if (!existing) {
+      markRole(res, 'primary', false)
+      res.status(404).json({ error: 'User not found' })
+      return
+    }
+    // Publish before the row change. A broker that is down leaves the profile
+    // as it was. The worker waits before it reads the original, so the PUT and
+    // the status update land first.
+    await publishPhotoJob({
+      userId: id,
+      site,
+      originalPath: paths.originalPath,
+      resizedPath: paths.resizedPath,
+    })
+    await putOrigin(paths.originalPath, req.body, contentType)
+    const user = await setPhoto(primary, id, { status: 'processing', ext }, site)
+    if (!user) {
+      markRole(res, 'primary', false)
+      res.status(404).json({ error: 'User not found' })
+      return
+    }
+    await setCachedUser(cache, id, user)
+    console.log(`published photo job for user ${id} on ${site}`)
+    markRole(res, 'primary', false)
+    res.status(202).json(user)
+  } catch (err) {
+    next(err)
+  }
+})
+
 app.delete('/api/users/:id', async (req, res, next) => {
   const id = userId(req, res)
   if (id == null) return
@@ -416,6 +497,23 @@ app.use((err, _req, res, _next) => {
     res.status(400).json({ error: 'Request body must be JSON' })
     return
   }
+  if (err.type === 'entity.too.large') {
+    const message = _req.path.endsWith('/photo')
+      ? 'Photo must be 5 MB or smaller'
+      : 'Request body is too large'
+    res.status(413).json({ error: message })
+    return
+  }
+  if (err instanceof QueueUnavailable) {
+    console.error(`photo queue unavailable (${err.message})`)
+    res.status(503).json({ error: 'Queue is unavailable' })
+    return
+  }
+  if (err instanceof OriginStoreError) {
+    console.error(`origin store failed (${err.message})`)
+    res.status(502).json({ error: 'Origin did not store the photo' })
+    return
+  }
   if (err instanceof SessionStoreUnavailable) {
     console.error(`session store unavailable (${err.message})`)
     res.status(503).json({ error: 'Session store is unavailable' })
@@ -440,7 +538,7 @@ function shutdown() {
     } catch (err) {
       console.error(`redis close failed (${err.message})`)
     }
-    Promise.all([primary.end(), replica.end()]).finally(() => process.exit(0))
+    Promise.all([closeQueue(), primary.end(), replica.end()]).finally(() => process.exit(0))
   })
 }
 

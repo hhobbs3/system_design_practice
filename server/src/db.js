@@ -1,4 +1,5 @@
 import pg from 'pg'
+import { photoPaths } from './photos.js'
 
 const { Pool } = pg
 
@@ -9,6 +10,8 @@ const userSelect = `
     u.last_name,
     u.origin_site,
     u.updated_at,
+    u.photo_status,
+    u.photo_ext,
     a.street_address,
     a.city,
     a.state,
@@ -41,6 +44,36 @@ export function openPool(connectionString, role) {
     console.error(`postgres ${role} pool error: ${err.message}`)
   })
   return pool
+}
+
+// Volumes created before profile photos have no photo columns. Fresh volumes
+// already match db/schema.sql, and these statements leave that schema as it is.
+export async function ensurePhotoColumns(pool) {
+  const client = await pool.connect()
+  try {
+    await client.query('SELECT pg_advisory_lock(7422)')
+    await client.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS photo_status TEXT')
+    await client.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS photo_ext TEXT')
+    await client.query(`
+      DO $$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint WHERE conname = 'users_photo_check'
+        ) THEN
+          ALTER TABLE users ADD CONSTRAINT users_photo_check CHECK (
+            (photo_status IS NULL AND photo_ext IS NULL)
+            OR (
+              photo_status IN ('processing', 'ready')
+              AND photo_ext IN ('jpg', 'png', 'webp')
+            )
+          );
+        END IF;
+      END $$
+    `)
+  } finally {
+    await client.query('SELECT pg_advisory_unlock(7422)').catch(() => {})
+    client.release()
+  }
 }
 
 export async function openDatabase(connectionString, role) {
@@ -192,6 +225,62 @@ export async function deleteUser(pool, id, site) {
   }
 }
 
+// photo is { status, ext } or null. The outbox row is the whole user, so the
+// other site learns the status through the same copy as any other write.
+export async function setPhoto(pool, id, photo, site) {
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const updated = await client.query(`
+      UPDATE users
+      SET photo_status = $1, photo_ext = $2
+      WHERE id = $3
+    `, [photo ? photo.status : null, photo ? photo.ext : null, id])
+    if (updated.rowCount === 0) {
+      await client.query('ROLLBACK')
+      return null
+    }
+    const user = await stampAndEnqueue(client, id, site, 'upsert')
+    await client.query('COMMIT')
+    return user
+  } catch (err) {
+    await rollback(client)
+    throw err
+  } finally {
+    client.release()
+  }
+}
+
+// The worker calls this after the resized object is on the origin. A second
+// delivery of the same job leaves the row as it is.
+export async function markPhotoReady(pool, id, site) {
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const current = await client.query(
+      'SELECT photo_status, photo_ext FROM users WHERE id = $1',
+      [id],
+    )
+    if (current.rowCount === 0 || current.rows[0].photo_ext == null) {
+      await client.query('ROLLBACK')
+      return null
+    }
+    if (current.rows[0].photo_status === 'ready') {
+      await client.query('COMMIT')
+      return getUserById(pool, id)
+    }
+    await client.query(`UPDATE users SET photo_status = 'ready' WHERE id = $1`, [id])
+    const user = await stampAndEnqueue(client, id, site, 'upsert')
+    await client.query('COMMIT')
+    return user
+  } catch (err) {
+    await rollback(client)
+    throw err
+  } finally {
+    client.release()
+  }
+}
+
 // The other site already committed this write. Apply it here without enqueueing
 // a copy back. A newer local row, or a newer delete, wins.
 export async function applyRemote(pool, event) {
@@ -229,14 +318,24 @@ export async function applyRemote(pool, event) {
     }
     const user = event.user
     await client.query(`
-      INSERT INTO users (id, first_name, last_name, origin_site, updated_at)
-      VALUES ($1, $2, $3, $4, $5)
+      INSERT INTO users (id, first_name, last_name, origin_site, updated_at, photo_status, photo_ext)
+      VALUES ($1, $2, $3, $4, $5, $6, $7)
       ON CONFLICT (id) DO UPDATE SET
         first_name = EXCLUDED.first_name,
         last_name = EXCLUDED.last_name,
         origin_site = EXCLUDED.origin_site,
-        updated_at = EXCLUDED.updated_at
-    `, [event.userId, user.firstName, user.lastName, event.originSite, incoming])
+        updated_at = EXCLUDED.updated_at,
+        photo_status = EXCLUDED.photo_status,
+        photo_ext = EXCLUDED.photo_ext
+    `, [
+      event.userId,
+      user.firstName,
+      user.lastName,
+      event.originSite,
+      incoming,
+      user.photo ? user.photo.status : null,
+      user.photo ? user.photo.ext : null,
+    ])
     await client.query('DELETE FROM phone_numbers WHERE user_id = $1', [event.userId])
     await client.query('DELETE FROM addresses WHERE user_id = $1', [event.userId])
     await insertAddress(client, event.userId, user.address)
@@ -352,6 +451,16 @@ function toUser(row, phoneNumbers) {
   const updatedAt = row.updated_at instanceof Date
     ? row.updated_at.toISOString()
     : row.updated_at
+  let photo = null
+  if (row.photo_status && row.photo_ext) {
+    const paths = photoPaths(row.id, row.photo_ext)
+    photo = {
+      status: row.photo_status,
+      ext: row.photo_ext,
+      originalPath: paths.originalPath,
+      resizedPath: row.photo_status === 'ready' ? paths.resizedPath : null,
+    }
+  }
   return {
     id: row.id,
     firstName: row.first_name,
@@ -363,6 +472,7 @@ function toUser(row, phoneNumbers) {
       postalCode: row.postal_code,
     },
     phoneNumbers,
+    photo,
     originSite: row.origin_site,
     updatedAt,
   }

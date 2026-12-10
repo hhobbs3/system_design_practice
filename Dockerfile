@@ -11,6 +11,8 @@ COPY origin/nginx.conf /etc/nginx/nginx.conf
 RUN sed -i 's/\r$//' /etc/nginx/nginx.conf
 COPY --from=client /src/dist/assets /usr/share/nginx/html/assets
 COPY --from=client /src/dist/images /usr/share/nginx/html/images
+RUN mkdir -p /usr/share/nginx/html/images/photos \
+    && chown nginx:nginx /usr/share/nginx/html/images/photos
 
 FROM node:22-bookworm-slim AS web
 WORKDIR /app

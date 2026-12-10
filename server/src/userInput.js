@@ -39,6 +39,9 @@ export function parseUserBody(body) {
     return { error: 'Postal code must be a whole number' }
   }
 
+  const photo = parsePhoto(body.photo)
+  if (photo.error) return photo
+
   if (!Array.isArray(body.phoneNumbers)) return { error: 'Phone numbers must be a list' }
   if (body.phoneNumbers.length > 10) return { error: 'A user can have at most 10 phone numbers' }
   const phoneNumbers = []
@@ -59,6 +62,19 @@ export function parseUserBody(body) {
         postalCode: postal,
       },
       phoneNumbers,
+      photo: photo.value,
     },
   }
+}
+
+function parsePhoto(photo) {
+  if (photo == null) return { value: null }
+  if (typeof photo !== 'object' || Array.isArray(photo)) return { error: 'Photo is invalid' }
+  if (photo.status !== 'processing' && photo.status !== 'ready') {
+    return { error: 'Photo status is invalid' }
+  }
+  if (photo.ext !== 'jpg' && photo.ext !== 'png' && photo.ext !== 'webp') {
+    return { error: 'Photo type is invalid' }
+  }
+  return { value: { status: photo.status, ext: photo.ext } }
 }

@@ -4,7 +4,7 @@ async function request(path, options = {}) {
     response = await fetch(path, {
       ...options,
       headers: {
-        ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+        ...(options.raw || !options.body ? {} : { 'Content-Type': 'application/json' }),
         ...options.headers,
       },
     })
@@ -90,4 +90,13 @@ export function updateUser(id, input) {
 
 export function deleteUser(id) {
   return request(`/api/users/${id}`, { method: 'DELETE' })
+}
+
+export function uploadPhoto(id, file) {
+  return request(`/api/users/${id}/photo`, {
+    method: 'POST',
+    body: file,
+    raw: true,
+    headers: { 'Content-Type': file.type },
+  }).then(({ body }) => body)
 }

@@ -1,9 +1,14 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
-import { deleteUser, getUser, updateUser } from '../api.js'
+import { deleteUser, getUser, updateUser, uploadPhoto } from '../api.js'
 import { readSource } from '../dbRole.js'
 import { useSession } from '../SessionBar.jsx'
 import UserForm from './UserForm.jsx'
+
+function assetBase() {
+  if (typeof window !== 'undefined' && window.__ASSET_BASE__) return window.__ASSET_BASE__
+  return ''
+}
 
 function sameUser(left, right) {
   if (!left || !right) return false
@@ -30,6 +35,9 @@ export default function UserProfile() {
   const [editing, setEditing] = useState(false)
   const [notice, setNotice] = useState(null)
   const [signingIn, setSigningIn] = useState(false)
+  const [file, setFile] = useState(null)
+  const [uploading, setUploading] = useState(false)
+  const fileInput = useRef(null)
   const { session, signIn } = useSession()
   const signedInHere = Boolean(session?.signedIn && Number(session.userId) === Number(user?.id))
 
@@ -40,6 +48,9 @@ export default function UserProfile() {
     setEditing(false)
     setNotice(null)
     setSource(null)
+    setFile(null)
+    setUploading(false)
+    if (fileInput.current) fileInput.current.value = ''
     const written = location.state?.justWritten
     const load = written && String(written.id) === id
       ? readUntilCaughtUp(id, written)
@@ -59,6 +70,27 @@ export default function UserProfile() {
     }
   }, [id, location.state])
 
+  useEffect(() => {
+    if (user?.photo?.status !== 'processing') return undefined
+    let cancelled = false
+    const timer = setInterval(() => {
+      getUser(id)
+        .then((read) => {
+          if (cancelled || !read.user) return
+          setUser(read.user)
+          setSource(readSource(read.role, read.fallback, read.cache))
+          if (read.user.photo?.status === 'ready') {
+            setNotice('The worker stored the resized photo on the origin.')
+          }
+        })
+        .catch(() => {})
+    }, 1000)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
+  }, [id, user?.photo?.status])
+
   async function save(input) {
     const saved = await updateUser(id, input)
     const read = await readUntilCaughtUp(id, saved)
@@ -76,6 +108,32 @@ export default function UserProfile() {
   async function remove() {
     await deleteUser(id)
     navigate('/')
+  }
+
+  async function upload(event) {
+    event.preventDefault()
+    if (!file || uploading || user.photo?.status === 'processing') return
+    if (file.type !== 'image/jpeg' && file.type !== 'image/png' && file.type !== 'image/webp') {
+      setNotice('Photo must be a JPEG, PNG, or WebP.')
+      return
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      setNotice('Photo must be 5 MB or smaller.')
+      return
+    }
+    setUploading(true)
+    setNotice(null)
+    try {
+      const saved = await uploadPhoto(id, file)
+      setUser(saved)
+      setFile(null)
+      if (fileInput.current) fileInput.current.value = ''
+      setNotice('The original is on the origin. The resize job is in the queue.')
+    } catch (err) {
+      setNotice(err.message)
+    } finally {
+      setUploading(false)
+    }
   }
 
   async function enter() {
@@ -115,6 +173,40 @@ export default function UserProfile() {
       )}
       {source && <p className="source">{source}</p>}
       {notice && <p className="status">{notice}</p>}
+      <section className="photo">
+        {user.photo?.status === 'ready' && (
+          <>
+            <img
+              className="portrait"
+              alt={`${user.firstName} ${user.lastName}`}
+              src={`${assetBase()}${user.photo.resizedPath}?v=${encodeURIComponent(user.updatedAt)}`}
+            />
+            <p className="source url">
+              {assetBase()}{user.photo.resizedPath}?v={encodeURIComponent(user.updatedAt)}
+            </p>
+          </>
+        )}
+        {user.photo?.status === 'processing' && (
+          <p>Processing. A worker is resizing this photo.</p>
+        )}
+        {user.photo == null && <p className="meta">No photo yet.</p>}
+        <form onSubmit={upload}>
+          <input
+            ref={fileInput}
+            type="file"
+            accept="image/jpeg,image/png,image/webp"
+            disabled={uploading || user.photo?.status === 'processing'}
+            onChange={(event) => setFile(event.target.files?.[0] ?? null)}
+          />
+          <button
+            type="submit"
+            disabled={!file || uploading || user.photo?.status === 'processing'}
+          >
+            {uploading ? 'Uploading…' : 'Upload photo'}
+          </button>
+        </form>
+        <p className="source">JPEG, PNG, or WebP, up to 5 MB. The web server stores the original and queues the resize.</p>
+      </section>
       {editing ? (
         <UserForm
           user={user}

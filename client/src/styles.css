@@ -294,6 +294,35 @@ button:focus-visible,
 
 .url { overflow-wrap: anywhere; }
 
+.photo { margin: 1rem 0 1.25rem; }
+
+.portrait {
+  display: block;
+  width: 8rem;
+  height: 8rem;
+  object-fit: cover;
+  background: var(--rule);
+}
+
+.photo form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  align-items: center;
+  margin-top: 0.75rem;
+}
+
+.photo input[type="file"] {
+  font: inherit;
+  font-size: 0.9rem;
+  max-width: 100%;
+}
+
+.photo input[type="file"]:focus-visible {
+  outline: 2px solid var(--link);
+  outline-offset: 2px;
+}
+
 .controls {
   display: flex;
   flex-wrap: wrap;

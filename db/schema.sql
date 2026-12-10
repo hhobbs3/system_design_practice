@@ -4,7 +4,17 @@ CREATE TABLE users (
   last_name TEXT NOT NULL,
   -- seed, east, or west. A copied row keeps the site that wrote it.
   origin_site TEXT NOT NULL DEFAULT 'seed',
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  -- null until a photo is uploaded. processing until a worker finishes.
+  photo_status TEXT,
+  photo_ext TEXT,
+  CONSTRAINT users_photo_check CHECK (
+    (photo_status IS NULL AND photo_ext IS NULL)
+    OR (
+      photo_status IN ('processing', 'ready')
+      AND photo_ext IN ('jpg', 'png', 'webp')
+    )
+  )
 );
 
 CREATE TABLE addresses (
