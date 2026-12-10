@@ -60,6 +60,12 @@ const db = await openDatabase(databaseUrl)
 const app = express()
 app.set('json spaces', 2)
 
+// The load balancer spreads requests. This header names the server that handled the one in hand.
+app.use((_req, res, next) => {
+  res.set('X-Server-Id', serverName)
+  next()
+})
+
 app.get('/health', (_req, res) => {
   res.json({
     server: serverName,
