@@ -1,10 +1,55 @@
+import { readFileSync } from 'node:fs'
 import path from 'node:path'
+import os from 'node:os'
 import express from 'express'
 import { getUserById, getUsers, openDatabase } from './db.js'
 
 const port = Number(process.env.PORT || 8080)
 const staticDir = process.env.STATIC_DIR || path.join(import.meta.dirname, '../public')
 const databaseUrl = process.env.DATABASE_URL
+const serverName = process.env.SERVER_NAME || os.hostname()
+
+function readFirst(paths) {
+  for (const file of paths) {
+    try {
+      return readFileSync(file, 'utf8').trim()
+    } catch {
+      // This cgroup layout is not the one the container is using.
+    }
+  }
+  return null
+}
+
+function readMemoryLimitBytes() {
+  const raw = readFirst([
+    '/sys/fs/cgroup/memory.max',
+    '/sys/fs/cgroup/memory/memory.limit_in_bytes',
+  ])
+  if (raw == null || raw === 'max') return null
+  const value = Number(raw)
+  // A real cap fits in a safe integer. cgroup v1 uses a huge sentinel for "no limit".
+  if (!Number.isSafeInteger(value) || value <= 0) return null
+  return value
+}
+
+function readCpuLimit() {
+  const raw = readFirst(['/sys/fs/cgroup/cpu.max'])
+  if (raw) {
+    const [quota, period] = raw.split(/\s+/)
+    if (quota === 'max') return null
+    const cpus = Number(quota) / Number(period)
+    if (!Number.isFinite(cpus) || cpus <= 0) return null
+    return Math.round(cpus * 100) / 100
+  }
+  const quotaRaw = readFirst(['/sys/fs/cgroup/cpu/cpu.cfs_quota_us'])
+  const periodRaw = readFirst(['/sys/fs/cgroup/cpu/cpu.cfs_period_us'])
+  if (quotaRaw == null || periodRaw == null) return null
+  const quota = Number(quotaRaw)
+  if (quota < 0) return null
+  const cpus = quota / Number(periodRaw)
+  if (!Number.isFinite(cpus) || cpus <= 0) return null
+  return Math.round(cpus * 100) / 100
+}
 
 if (!databaseUrl) {
   console.error('DATABASE_URL is required')
@@ -14,6 +59,17 @@ if (!databaseUrl) {
 const db = await openDatabase(databaseUrl)
 const app = express()
 app.set('json spaces', 2)
+
+app.get('/health', (_req, res) => {
+  res.json({
+    server: serverName,
+    memory: {
+      rssBytes: process.memoryUsage().rss,
+      limitBytes: readMemoryLimitBytes(),
+    },
+    cpuLimit: readCpuLimit(),
+  })
+})
 
 app.get('/api/users', async (_req, res, next) => {
   try {
