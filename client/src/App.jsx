@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { BrowserRouter, Link, Route, Routes, useLocation } from 'react-router-dom'
 import CdnLogo from './CdnLogo.jsx'
+import SessionBar, { SessionProvider } from './SessionBar.jsx'
 import UserList from './pages/UserList.jsx'
 import UserProfile from './pages/UserProfile.jsx'
 
@@ -62,30 +63,39 @@ function ServerCap() {
   )
 }
 
+function Frame() {
+  return (
+    <div className="sheet">
+      <header className="mast">
+        <div>
+          <p className="kicker">Stateless web</p>
+          <h1>
+            <Link to="/">Directory</Link>
+          </h1>
+        </div>
+        <p className="kicker">Session in Redis</p>
+      </header>
+      <p className="lede">
+        Sign in on a profile. The browser keeps a session id, and Redis keeps the session, so a refresh can be answered by either web server and you stay signed in. The page itself still comes from the load balancer. JS, CSS, and the logo still come from the edge, and origin is the fallback when the edge is stopped. A profile read still checks Redis and shows X-Cache.
+      </p>
+      <SessionBar />
+      <ServerCap />
+      <CdnLogo />
+      <Routes>
+        <Route path="/" element={<UserList />} />
+        <Route path="/users/:id" element={<UserProfile />} />
+        <Route path="*" element={<p className="status">This page is not on the server.</p>} />
+      </Routes>
+    </div>
+  )
+}
+
 export default function App() {
   return (
     <BrowserRouter>
-      <div className="sheet">
-        <header className="mast">
-          <div>
-            <p className="kicker">CDN</p>
-            <h1>
-              <Link to="/">Directory</Link>
-            </h1>
-          </div>
-          <p className="kicker">Edge, 30 second TTL</p>
-        </header>
-        <p className="lede">
-          This page comes from the load balancer. The JS, CSS, and logo are files on origin, and the browser asks the edge for them. A miss at the edge is fetched from origin and stored for 30 seconds. The next request for that URL is a hit. The logo uses a version query, so v=2 is a different object from v=1. If the edge is stopped, reload and the same files come from origin. A profile still checks Redis and shows X-Cache. The logo line is X-Cache-Status from the edge.
-        </p>
-        <ServerCap />
-        <CdnLogo />
-        <Routes>
-          <Route path="/" element={<UserList />} />
-          <Route path="/users/:id" element={<UserProfile />} />
-          <Route path="*" element={<p className="status">This page is not on the server.</p>} />
-        </Routes>
-      </div>
+      <SessionProvider>
+        <Frame />
+      </SessionProvider>
     </BrowserRouter>
   )
 }

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { deleteUser, getUser, updateUser } from '../api.js'
 import { readSource } from '../dbRole.js'
+import { useSession } from '../SessionBar.jsx'
 import UserForm from './UserForm.jsx'
 
 function sameUser(left, right) {
@@ -28,6 +29,9 @@ export default function UserProfile() {
   const [error, setError] = useState(null)
   const [editing, setEditing] = useState(false)
   const [notice, setNotice] = useState(null)
+  const [signingIn, setSigningIn] = useState(false)
+  const { session, signIn } = useSession()
+  const signedInHere = Boolean(session?.signedIn && Number(session.userId) === Number(user?.id))
 
   useEffect(() => {
     let cancelled = false
@@ -72,6 +76,19 @@ export default function UserProfile() {
   async function remove() {
     await deleteUser(id)
     navigate('/')
+  }
+
+  async function enter() {
+    setSigningIn(true)
+    setNotice(null)
+    try {
+      const next = await signIn(user.id)
+      setNotice(`Signed in on ${next.createdBy}. The session is in ${next.store}.`)
+    } catch (err) {
+      setNotice(err.message)
+    } finally {
+      setSigningIn(false)
+    }
   }
 
   if (error) return <p className="status" role="alert">{error}</p>
@@ -131,6 +148,11 @@ export default function UserProfile() {
             <button type="button" onClick={() => { setEditing(true); setNotice(null) }}>
               Edit profile
             </button>
+            {!signedInHere && (
+              <button type="button" onClick={enter} disabled={signingIn}>
+                {session?.signedIn ? 'Sign in as this user' : 'Sign in'}
+              </button>
+            )}
           </div>
         </>
       )}

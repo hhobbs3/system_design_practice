@@ -6,7 +6,7 @@ The chapter starts with one server and adds a component at a time until the syst
 
 Everything runs on your machine with [Docker Desktop](https://www.docker.com/products/docker-desktop/) and Docker Compose. There is no paid hosting. DNS, a load balancer, a database, a cache, a CDN, a queue, and metrics all have a local stand-in that behaves like the component in the book.
 
-Current step: **7 — CDN**. Steps 8–12 are still plans.
+Current step: **8 — Stateless web**. Steps 9–12 are still plans.
 
 ## How we will work
 
@@ -18,7 +18,7 @@ Current step: **7 — CDN**. Steps 8–12 are still plans.
 
 ## Run
 
-Current step: **7 — CDN**. Docker Desktop has to be running. Instructions for this step are in [README.md](README.md).
+Current step: **8 — Stateless web**. Docker Desktop has to be running. Instructions for this step are in [README.md](README.md).
 
 ```powershell
 docker compose up --build
@@ -32,7 +32,7 @@ docker compose up --build
 - Origin: http://localhost:8082
 - Logo: http://localhost:8081/images/logo.png?v=1
 
-`docker compose ps` shows `lb`, `edge`, `origin`, `web1`, `web2`, `redis`, `postgres-primary`, and `postgres-replica`. `lb` publishes `8080`. `edge` publishes `8081` and caches origin files for 30 seconds (`X-Cache-Status: HIT` or `MISS`). `origin` publishes `8082`. `logo.png?v=2` is a different object from `v=1`. Stopping `edge` leaves the page loading JS, CSS, and images from `origin`. The HTML stays on the web tier. `GET /api/users/:id` checks Redis first (`X-Cache: HIT` or `MISS`, 60 second TTL). A miss reads the replica and stores the row. A hit does not query a database. Update and delete remove that key. If Redis is stopped, the profile still comes from the database. Writes go to the primary. The user list, and a profile miss, use the replica (`X-Db-Role: replica`) and fall back to the primary if the replica is stopped (`X-Db-Fallback: replica`). `scripts/promote-replica.ps1` stops the primary and promotes the replica. `web1` and `web2` share one image and publish no host port. Every response includes `X-Server-Id`. Each web container is still limited to `0.50` CPU and `128M`. Redis and both Postgres services publish no host port. Redis keeps at most 32mb and evicts with `allkeys-lru`. `docker compose down` leaves both database volumes and drops the Redis cache and the edge cache with those containers. The origin files stay in the origin image. `docker compose down -v` drops the database volumes too, and the next start runs the schema and seed again, including user 12 (John Smith).
+`docker compose ps` shows `lb`, `edge`, `origin`, `web1`, `web2`, `redis`, `postgres-primary`, and `postgres-replica`. `lb` publishes `8080` and does not pin a browser to one web server. Sign-in sets a `sid` cookie and stores the session in Redis for one hour (`X-Session: HIT` or `MISS`, `X-Session-Created-By` for the server that handled sign-in). `X-Server-Id` can change while that session stays. `docker-compose.sticky.yml` is the in-memory drill: `ip_hash` plus `SESSION_STORE=memory`. Stop the server named by `X-Server-Id` and that sign-in is gone. Adding another web server needs no session copy, because the key is already in Redis. `edge` publishes `8081` and caches origin files for 30 seconds (`X-Cache-Status: HIT` or `MISS`). `origin` publishes `8082`. `logo.png?v=2` is a different object from `v=1`. Stopping `edge` leaves the page loading JS, CSS, and images from `origin`. The HTML stays on the web tier. `GET /api/users/:id` checks Redis first (`X-Cache: HIT` or `MISS`, 60 second TTL). A miss reads the replica and stores the row. A hit does not query a database. Update and delete remove that key. If Redis is stopped, the profile still comes from the database, and sign-in returns 503 because the session has no other copy. Writes go to the primary. The user list, and a profile miss, use the replica (`X-Db-Role: replica`) and fall back to the primary if the replica is stopped (`X-Db-Fallback: replica`). `scripts/promote-replica.ps1` stops the primary and promotes the replica. `web1` and `web2` share one image and publish no host port. Every response includes `X-Server-Id`. Each web container is still limited to `0.50` CPU and `128M`. Redis and both Postgres services publish no host port. Redis keeps at most 32mb and evicts with `allkeys-lru`. `docker compose down` leaves both database volumes and drops the Redis cache, the sessions, and the edge cache with those containers. The origin files stay in the origin image. `docker compose down -v` drops the database volumes too, and the next start runs the schema and seed again, including user 12 (John Smith).
 
 Stop with Ctrl+C.
 
@@ -366,6 +366,6 @@ Confirmed for this chapter:
 
 ## Next action
 
-Step 7 is the system you can run. Step 8 (stateless web) waits until you ask for it.
+Step 8 is the system you can run. Step 9 (data centers) waits until you ask for it.
 
-Suggested commit for this step: `Serve static assets from a local CDN edge with origin fallback`
+Suggested commit for this step: `Move sessions to Redis so any web server can handle a user`

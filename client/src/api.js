@@ -15,17 +15,50 @@ async function request(path, options = {}) {
   const role = response.headers.get('X-Db-Role')
   const fallback = response.headers.get('X-Db-Fallback')
   const cache = response.headers.get('X-Cache')
-  if (response.status === 204) return { body: null, role, fallback, cache }
+  const server = response.headers.get('X-Server-Id')
+  const session = response.headers.get('X-Session')
+  const sessionStore = response.headers.get('X-Session-Store')
+  const createdBy = response.headers.get('X-Session-Created-By')
+  const meta = { role, fallback, cache, server, session, sessionStore, createdBy }
+  if (response.status === 204) return { body: null, ...meta }
 
   const body = await response.json().catch(() => null)
-  if (response.status === 404) return { body: null, role, fallback, cache }
+  if (response.status === 404) return { body: null, ...meta }
   if (!response.ok) {
     const message = body && typeof body.error === 'string'
       ? body.error
       : `The server returned ${response.status}`
     throw new Error(message)
   }
-  return { body, role, fallback, cache }
+  return { body, ...meta }
+}
+
+function asSession({ body, server, session, sessionStore, createdBy }) {
+  return {
+    signedIn: Boolean(body?.signedIn),
+    userId: body?.userId ?? null,
+    createdBy: createdBy || body?.createdBy || null,
+    store: sessionStore || body?.store || null,
+    server: server || null,
+    status: session,
+  }
+}
+
+export function getSession() {
+  return request('/api/session').then(asSession)
+}
+
+export async function signIn(userId) {
+  const result = await request('/api/session', {
+    method: 'POST',
+    body: JSON.stringify({ userId: Number(userId) }),
+  })
+  if (!result.body?.signedIn) throw new Error('User not found')
+  return asSession(result)
+}
+
+export function signOut() {
+  return request('/api/session', { method: 'DELETE' })
 }
 
 export async function getUsers() {

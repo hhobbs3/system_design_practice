@@ -24,5 +24,6 @@ ENV STATIC_DIR=/app/public
 ENV DATABASE_WRITE_URL=postgres://directory:directory@postgres-primary:5432/directory
 ENV DATABASE_READ_URL=postgres://directory:directory@postgres-replica:5432/directory
 ENV REDIS_URL=redis://redis:6379
+ENV SESSION_STORE=redis
 EXPOSE 8080
 CMD ["node", "src/index.js"]

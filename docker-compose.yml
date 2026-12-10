@@ -12,7 +12,10 @@ services:
         condition: service_healthy
 
   # Same image, same databases, no host port. The cap is still per server.
-  # The image build's last stage is the web server. origin is an earlier stage.
+  # SESSION_STORE=redis keeps the sign-in in Redis, so another web container
+  # can read it without copying anything. The in-memory drill is
+  # docker-compose.sticky.yml. The image build's last stage is the web server.
+  # origin is an earlier stage.
   web1: &web
     image: directory-web
     build:
@@ -23,6 +26,7 @@ services:
       DATABASE_WRITE_URL: postgres://directory:directory@postgres-primary:5432/directory
       DATABASE_READ_URL: postgres://directory:directory@postgres-replica:5432/directory
       REDIS_URL: redis://redis:6379
+      SESSION_STORE: redis
       SERVER_NAME: web1
     deploy:
       resources:
@@ -50,6 +54,7 @@ services:
       DATABASE_WRITE_URL: postgres://directory:directory@postgres-primary:5432/directory
       DATABASE_READ_URL: postgres://directory:directory@postgres-replica:5432/directory
       REDIS_URL: redis://redis:6379
+      SESSION_STORE: redis
       SERVER_NAME: web2
 
   # Profile cache. allkeys-lru drops the least recently used key once the

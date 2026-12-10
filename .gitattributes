@@ -1,4 +1,5 @@
 nginx/nginx.conf text eol=lf
+nginx/nginx.sticky.conf text eol=lf
 edge/nginx.conf text eol=lf
 origin/nginx.conf text eol=lf
 *.sh text eol=lf

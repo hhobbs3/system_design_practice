@@ -14,6 +14,17 @@ import {
   withReplica,
 } from './db.js'
 import { closeCache, getCachedUser, invalidateUser, openCache, setCachedUser } from './cache.js'
+import {
+  SessionStoreUnavailable,
+  clearSessionCookie,
+  createSession,
+  deleteSession,
+  openSessions,
+  parseSessionBody,
+  readSession,
+  readSessionCookie,
+  sessionCookie,
+} from './sessions.js'
 import { parseUserBody } from './userInput.js'
 
 const port = Number(process.env.PORT || 8080)
@@ -21,6 +32,7 @@ const staticDir = process.env.STATIC_DIR || path.join(import.meta.dirname, '../p
 const writeUrl = process.env.DATABASE_WRITE_URL
 const readUrl = process.env.DATABASE_READ_URL
 const redisUrl = process.env.REDIS_URL
+const sessionStoreName = process.env.SESSION_STORE || 'redis'
 const serverName = process.env.SERVER_NAME || os.hostname()
 
 function readFirst(paths) {
@@ -82,6 +94,10 @@ if (!writeUrl || !readUrl || !redisUrl) {
   console.error('DATABASE_WRITE_URL, DATABASE_READ_URL, and REDIS_URL are required')
   process.exit(1)
 }
+if (sessionStoreName !== 'redis' && sessionStoreName !== 'memory') {
+  console.error('SESSION_STORE must be redis or memory')
+  process.exit(1)
+}
 
 const primary = await openDatabase(writeUrl, 'primary')
 const replica = openPool(readUrl, 'replica')
@@ -92,6 +108,7 @@ try {
   console.error(`replica not ready at startup (${err.message}); reads will use the primary until it is`)
 }
 const cache = await openCache(redisUrl)
+const sessions = openSessions({ store: sessionStoreName, serverName, redis: cache })
 
 const app = express()
 app.set('json spaces', 2)
@@ -117,6 +134,83 @@ app.get('/health', (_req, res) => {
     },
     cpuLimit: readCpuLimit(),
   })
+})
+
+// The cookie is an id. The session record is in the shared store, so whichever
+// web server receives the next request can read it.
+app.use('/api/session', (_req, res, next) => {
+  res.set('X-Session-Store', sessions.store)
+  next()
+})
+
+app.get('/api/session', async (req, res, next) => {
+  const cookie = readSessionCookie(req)
+  try {
+    const record = cookie.id ? await readSession(sessions, cookie.id) : null
+    if (!record) {
+      if (cookie.present) res.set('Set-Cookie', clearSessionCookie())
+      res.set('X-Session', 'MISS')
+      res.json({ signedIn: false, store: sessions.store })
+      return
+    }
+    res.set('X-Session', 'HIT')
+    res.set('X-Session-Created-By', record.createdBy)
+    res.json({
+      signedIn: true,
+      userId: record.userId,
+      createdBy: record.createdBy,
+      store: sessions.store,
+    })
+  } catch (err) {
+    next(err)
+  }
+})
+
+app.post('/api/session', express.json({ limit: '32kb' }), async (req, res, next) => {
+  const parsed = parseSessionBody(req.body)
+  if (parsed.error) {
+    res.status(400).json({ error: parsed.error })
+    return
+  }
+  try {
+    const read = await withReplica(replica, primary, (pool) => getUserById(pool, parsed.value))
+    markRole(res, read.role, read.fallback)
+    if (!read.result) {
+      res.status(404).json({ error: 'User not found' })
+      return
+    }
+    const previous = readSessionCookie(req)
+    if (previous.id) await deleteSession(sessions, previous.id)
+    const created = await createSession(sessions, parsed.value)
+    console.log(`session for user ${created.userId} created on ${created.createdBy} (${sessions.store})`)
+    res.set('Set-Cookie', sessionCookie(created.id))
+    res.set('X-Session', 'HIT')
+    res.set('X-Session-Created-By', created.createdBy)
+    res.status(201).json({
+      signedIn: true,
+      userId: created.userId,
+      createdBy: created.createdBy,
+      store: sessions.store,
+      sessionId: created.id,
+    })
+  } catch (err) {
+    next(err)
+  }
+})
+
+app.delete('/api/session', async (req, res, next) => {
+  const cookie = readSessionCookie(req)
+  try {
+    if (cookie.id) await deleteSession(sessions, cookie.id)
+    res.set('Set-Cookie', clearSessionCookie())
+    res.status(204).end()
+  } catch (err) {
+    next(err)
+  }
+})
+
+app.all('/api/session', (_req, res) => {
+  res.status(404).json({ error: 'Not found' })
 })
 
 app.get('/api/users', async (_req, res, next) => {
@@ -240,6 +334,11 @@ app.use((req, res) => {
 app.use((err, _req, res, _next) => {
   if (err.type === 'entity.parse.failed') {
     res.status(400).json({ error: 'Request body must be JSON' })
+    return
+  }
+  if (err instanceof SessionStoreUnavailable) {
+    console.error(`session store unavailable (${err.message})`)
+    res.status(503).json({ error: 'Session store is unavailable' })
     return
   }
   console.error(err)

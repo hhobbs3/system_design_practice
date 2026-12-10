@@ -175,6 +175,12 @@ pre {
   font-variant-numeric: tabular-nums;
 }
 
+.session-note { margin-top: 1.25rem; }
+
+.session .cap { margin-bottom: 0; }
+
+.session .actions { margin-top: 0.75rem; }
+
 .form {
   display: grid;
   gap: 0.85rem;
